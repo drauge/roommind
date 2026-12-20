@@ -38,6 +38,7 @@ import {
 import "./shared/rs-list-row";
 import "./shared/rs-badge";
 import "./settings/rs-settings-general";
+import "./settings/rs-settings-sites";
 import "./settings/rs-settings-sensors";
 import "./settings/rs-settings-price";
 import "./settings/rs-settings-control";
@@ -485,6 +486,8 @@ export class RsSettings extends LitElement {
           .climateControlActive=${this._climateControlActive}
           @setting-changed=${this._onSettingChanged}
         ></rs-settings-general>`;
+      case "sites":
+        return html`<rs-settings-sites .hass=${this.hass}></rs-settings-sites>`;
       case "sensors":
         return html`<rs-settings-sensors
           .hass=${this.hass}
@@ -628,6 +631,12 @@ export class RsSettings extends LitElement {
           on: true,
         };
       }
+      case "sites":
+        return {
+          text: localize("sites.summary", l, {
+            count: new Set(Object.values(this.rooms).map((room) => room.site_id)).size || 1,
+          }),
+        };
       case "vacation": {
         if (!this._vacationActive) return { text: off, on: false };
         const temp = `${formatTempLocale(this._vacationTemp, this.hass, 0, 1)}\u00a0${tempUnit(this.hass)}`;

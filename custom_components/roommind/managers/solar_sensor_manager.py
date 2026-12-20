@@ -175,10 +175,17 @@ class SolarSensorManager:
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
+        self._latitude = hass.config.latitude
+        self._longitude = hass.config.longitude
         self._rooms: dict[str, _SensorState] = {}
         # dirty: save now (calibrated, new sensor, position); learned: save with the thermal data
         self.dirty = False
         self.learned = False
+
+    def set_coordinates(self, latitude: float, longitude: float) -> None:
+        """Set the active room site's coordinates for the current cycle."""
+        self._latitude = latitude
+        self._longitude = longitude
 
     # --- per cycle ---
 
@@ -219,8 +226,8 @@ class SolarSensorManager:
         st.last_ts = now
 
         raw = self._reading(state, kind, q_model, now)
-        lat = self.hass.config.latitude
-        lon = self.hass.config.longitude
+        lat = self._latitude
+        lon = self._longitude
         capped = raw is not None and self._at_cap(st, raw, _sun_day(now, lon))
         b = _bin(solar_azimuth(lat, lon, now))
         is_open = shading_factor >= SOLAR_SENSOR_OPEN_SHADING

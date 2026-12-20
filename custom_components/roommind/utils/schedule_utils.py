@@ -6,8 +6,9 @@ import logging
 import math
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
+from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -43,23 +44,48 @@ from .price_utils import PriceSignal, apply_price_shift
 _LOGGER = logging.getLogger(__name__)
 
 
-def find_active_block(schedule_blocks: dict, ts: float) -> dict[str, Any] | None:
+def find_active_block(
+    schedule_blocks: dict, ts: float, time_zone: ZoneInfo | str | None = None
+) -> dict[str, Any] | None:
     """Find the schedule block active at the given timestamp.
 
     Returns the block's ``data`` dict, or None if no block matches.
     Caller must check ``schedule_blocks is None`` before calling.
     """
-    dt = dt_util.as_local(datetime.fromtimestamp(ts, tz=UTC))
+    if isinstance(time_zone, str):
+        time_zone = ZoneInfo(time_zone)
+    dt = (
+        datetime.fromtimestamp(ts, tz=time_zone)
+        if time_zone is not None
+        else dt_util.as_local(datetime.fromtimestamp(ts, tz=UTC))
+    )
     day_name = _WEEKDAYS[dt.weekday()]
-    current_time = dt.time()
-    day_blocks = schedule_blocks.get(day_name, [])
-    for block in day_blocks:
-        from_raw = block.get("from", "00:00:00")
-        to_raw = block.get("to", "00:00:00")
-        from_time = from_raw if hasattr(from_raw, "hour") else datetime.strptime(str(from_raw), "%H:%M:%S").time()
-        to_time = to_raw if hasattr(to_raw, "hour") else datetime.strptime(str(to_raw), "%H:%M:%S").time()
-        if from_time <= current_time < to_time:
-            return dict(block.get("data", {}))
+    day_blocks = schedule_blocks.get(day_name, []) or []
+    candidate_days: list[tuple[Any, Any]]
+    if time_zone is None:
+        candidate_days = [(dt.date(), day_blocks)]
+    else:
+        previous = dt.date() - timedelta(days=1)
+        candidate_days = [
+            (dt.date(), day_blocks),
+            (previous, schedule_blocks.get(_WEEKDAYS[previous.weekday()], []) or []),
+        ]
+    for block_day, blocks in candidate_days:
+        for block in blocks:
+            from_raw = block.get("from", "00:00:00")
+            to_raw = block.get("to", "00:00:00")
+            from_time = from_raw if hasattr(from_raw, "hour") else datetime.strptime(str(from_raw), "%H:%M:%S").time()
+            to_time = to_raw if hasattr(to_raw, "hour") else datetime.strptime(str(to_raw), "%H:%M:%S").time()
+            if time_zone is None:
+                if from_time <= dt.time() < to_time:
+                    return dict(block.get("data", {}))
+                continue
+            start = datetime.combine(block_day, from_time, tzinfo=time_zone).replace(fold=0).timestamp()
+            end_local = datetime.combine(block_day, to_time, tzinfo=time_zone).replace(fold=0)
+            if to_time <= from_time:
+                end_local += timedelta(days=1)
+            if start <= ts < end_local.timestamp():
+                return dict(block.get("data", {}))
     return None
 
 
@@ -243,6 +269,7 @@ def resolve_target_at_time(
     block_temp_converter: Callable[[float], float] | None = None,
     presence_away_action: str = "eco",
     schedule_off_action: str = "eco",
+    time_zone: ZoneInfo | str | None = None,
 ) -> float | None:
     """Resolve what the target temp would be at a specific timestamp.
 
@@ -262,7 +289,7 @@ def resolve_target_at_time(
     # 3. Schedule blocks
     if schedule_blocks is None:
         return comfort_temp
-    data = find_active_block(schedule_blocks, ts)
+    data = find_active_block(schedule_blocks, ts, time_zone)
     if data is not None:
         block_temp = data.get("temperature")
         if block_temp is not None:
@@ -298,6 +325,7 @@ def resolve_targets_at_time(
     away_cool: float | None = None,
     override_off: bool = False,
     shift_at_home: Callable[[TargetTemps], TargetTemps] | None = None,
+    time_zone: ZoneInfo | str | None = None,
 ) -> TargetTemps:
     """Resolve dual heat/cool target temps at a specific timestamp.
 
@@ -328,6 +356,7 @@ def resolve_targets_at_time(
             eco_cool,
             block_temp_converter,
             schedule_off_action,
+            time_zone,
         )
         return cap_to_eco(targets, eco_heat, eco_cool) if room_vacant else targets
 
@@ -407,10 +436,11 @@ def _schedule_targets_at_time(
     eco_cool: float,
     block_temp_converter: Callable[[float], float] | None,
     schedule_off_action: str,
+    time_zone: ZoneInfo | str | None = None,
 ) -> TargetTemps:
     if schedule_blocks is None:
         return TargetTemps(heat=comfort_heat, cool=comfort_cool)
-    data = find_active_block(schedule_blocks, ts)
+    data = find_active_block(schedule_blocks, ts, time_zone)
     if data is not None:
         heat_temp_raw = data.get("heat_temperature")
         cool_temp_raw = data.get("cool_temperature")
@@ -478,7 +508,9 @@ def _schedule_sets_preheat(schedule_blocks: dict) -> bool:
     return False
 
 
-def make_preheat_lead_resolver(schedule_blocks: dict | None, room: dict) -> Callable[[float], float | None] | None:
+def make_preheat_lead_resolver(
+    schedule_blocks: dict | None, room: dict, time_zone: ZoneInfo | str | None = None
+) -> Callable[[float], float | None] | None:
     """How far ahead (seconds) the heat target in force at a time may be pre-heated for.
 
     None from the resolver: as far as the planner looks; 0: no pre-heat, not even
@@ -491,7 +523,7 @@ def make_preheat_lead_resolver(schedule_blocks: dict | None, room: dict) -> Call
     room_lead: float | None = None if room.get("preheat_enabled", True) else 0.0
 
     def lead(ts: float) -> float | None:
-        data = find_active_block(schedule_blocks, ts)
+        data = find_active_block(schedule_blocks, ts, time_zone)
         parsed = parse_block_preheat(data.get(PREHEAT_BLOCK_KEY)) if data is not None else _UNSET
         return room_lead if parsed is _UNSET else cast(float | None, parsed)
 
@@ -558,6 +590,39 @@ def next_schedule_change(hass: HomeAssistant, room: dict) -> float | None:
     entity_id = get_active_schedule_entity(hass, room)
     state = hass.states.get(entity_id) if entity_id else None
     return _next_event(state)
+
+
+def next_schedule_change_from_blocks(schedule_blocks: dict, now: float, time_zone: ZoneInfo | str) -> float | None:
+    """Return the next site-local block boundary.
+
+    Ambiguous fall-back boundaries use the first occurrence (``fold=0``), so a
+    repeated wall-clock hour cannot trigger the same transition twice.
+    Nonexistent spring-forward boundaries normalize through ``timestamp()`` to
+    the first real instant after the gap.
+    """
+    zone = ZoneInfo(time_zone) if isinstance(time_zone, str) else time_zone
+    local_now = datetime.fromtimestamp(now, zone)
+    candidates: list[float] = []
+    for day_offset in range(8):
+        day = local_now.date() + timedelta(days=day_offset)
+        for block in schedule_blocks.get(_WEEKDAYS[day.weekday()], []) or []:
+            raw_from = block.get("from", "00:00:00")
+            raw_to = block.get("to", "00:00:00")
+            from_time = raw_from if hasattr(raw_from, "hour") else datetime.strptime(str(raw_from), "%H:%M:%S").time()
+            to_time = raw_to if hasattr(raw_to, "hour") else datetime.strptime(str(raw_to), "%H:%M:%S").time()
+            boundaries = (
+                datetime.combine(day, from_time, tzinfo=zone).replace(fold=0),
+                datetime.combine(
+                    day + (timedelta(days=1) if to_time <= from_time else timedelta()),
+                    to_time,
+                    tzinfo=zone,
+                ).replace(fold=0),
+            )
+            for local_boundary in boundaries:
+                timestamp = local_boundary.timestamp()
+                if timestamp > now:
+                    candidates.append(timestamp)
+    return min(candidates) if candidates else None
 
 
 def _next_event(state: Any) -> float | None:
@@ -783,6 +848,7 @@ def make_target_resolver(
             away_cool=room.get("away_cool"),
             override_off=is_override_off(room),
             shift_at_home=at_home_price_shift(ts, room, settings, price_signal),
+            time_zone=settings.get("time_zone"),
         )
         if targets.heat is None and targets.cool is None:
             return targets

@@ -13,6 +13,7 @@ import type {
   RoomFanMode,
   PresenceAwayAction,
   OverrideDurationMode,
+  SiteConfig,
 } from "../types";
 import "./room-detail/rs-room-hero";
 import "./rs-schedule-settings";
@@ -46,7 +47,7 @@ import {
 import { localize, type TranslationKey } from "../utils/localize";
 import { errorText } from "../utils/errors";
 import { showToast } from "../utils/toast";
-import { fireSaveStatus } from "../utils/events";
+import { fireSaveStatus, getSelectValue } from "../utils/events";
 import {
   acHeatingLocked,
   deviceAbilities,
@@ -105,6 +106,7 @@ function configDevices(c: RoomConfig): DeviceConfig[] {
  * fields changed here, so neither writes a stale copy back.
  */
 const ROOM_FIELDS: [string, RoomFieldSync][] = [
+  ["site_id", plain("_siteId", (c) => c?.site_id ?? "default")],
   ["devices", plain("_devices", (c) => (c ? configDevices(c) : []))],
   ["temperature_sensor", plain("_selectedTempSensor", (c) => c?.temperature_sensor ?? "")],
   ["humidity_sensor", plain("_selectedHumiditySensor", (c) => c?.humidity_sensor ?? "")],
@@ -322,6 +324,8 @@ export class RsRoomDetail extends LitElement {
   @state() private _editing: EditableSection | null = null;
   @state() private _selectedPresencePersons: string[] = [];
   @state() private _displayName = "";
+  @state() private _siteId = "default";
+  @state() private _sites: SiteConfig[] = [];
   @state() private _selectedCovers: Set<string> = new Set();
   @state() private _coversAutoEnabled = false;
   @state() private _coversDeployThreshold = 1.5;
@@ -425,12 +429,42 @@ export class RsRoomDetail extends LitElement {
         color: var(--rs-err-text);
         font-size: 13px;
       }
+
+      .site-picker {
+        display: grid;
+        gap: 8px;
+        padding: var(--rs-space-4);
+      }
+
+      .site-picker label {
+        font-size: var(--rs-font-sm);
+        color: var(--secondary-text-color);
+      }
+
+      .site-picker p {
+        margin: 0;
+        font-size: var(--rs-font-sm);
+        color: var(--secondary-text-color);
+        line-height: 1.4;
+      }
     `,
   ];
 
   connectedCallback() {
     super.connectedCallback();
     this._initFromConfig();
+    void this._loadSites();
+  }
+
+  private async _loadSites() {
+    try {
+      const response = await this.hass.callWS<{ sites: SiteConfig[] }>({
+        type: "roommind/sites/list",
+      });
+      this._sites = response.sites;
+    } catch {
+      this._sites = [];
+    }
   }
 
   disconnectedCallback() {
@@ -614,6 +648,7 @@ export class RsRoomDetail extends LitElement {
                 : nothing
             }
           </rs-room-hero>
+          ${this._sites.length > 1 ? this._renderSiteCard() : nothing}
           ${outdoor ? nothing : this._renderControlCard()}
         </div>
         <div class="col right">
@@ -628,6 +663,30 @@ export class RsRoomDetail extends LitElement {
       </div>
       ${this._renderEditDialog()} ${this._renderDeleteDialog()}
     `;
+  }
+
+  private _renderSiteCard() {
+    const l = this.hass.language;
+    return html`<rs-list-card>
+      <div class="site-picker">
+        <label>${localize("room.site", l)}</label>
+        <ha-select
+          .value=${this._siteId}
+          @selected=${(e: Event) => {
+            const next = getSelectValue(e);
+            if (next && next !== this._siteId) {
+              this._siteId = next;
+              this._autoSave();
+            }
+          }}
+        >
+          ${this._sites.map(
+            (site) => html`<ha-list-item value=${site.site_id}>${site.name}</ha-list-item>`,
+          )}
+        </ha-select>
+        <p>${localize("room.site_move_warning", l)}</p>
+      </div>
+    </rs-list-card>`;
   }
 
   private _renderControlCard() {

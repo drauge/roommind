@@ -45,9 +45,27 @@ def _make_store_mock(rooms=None, settings=None):
     if settings:
         default_settings.update(settings)
     store.get_settings.return_value = default_settings
+
+    def current_site():
+        settings_now = dict(store.get_settings.return_value)
+        return {
+            **settings_now,
+            "site_id": "default",
+            "name": "Home",
+            "time_zone": "UTC",
+            "latitude": 0.0,
+            "longitude": 0.0,
+            "climate_control_active": settings_now.get("climate_control_active", True),
+        }
+
+    store.get_sites.side_effect = lambda: {"default": current_site()}
+    store.get_site.side_effect = lambda site_id: current_site() if site_id == "default" else None
+    store.get_default_site_id.return_value = "default"
+    store.get_room_site_id.side_effect = lambda room: room.get("site_id", "default")
     store.get_thermal_data.return_value = {}
     store.async_save_thermal_data = AsyncMock()
     store.async_save_settings = AsyncMock()
+    store.async_save_site = AsyncMock()
     return store
 
 

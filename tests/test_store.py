@@ -242,13 +242,14 @@ async def test_orphan_settings_removed_on_load(store):
 
 
 @pytest.mark.asyncio
-async def test_orphan_settings_load_without_them_no_save(store):
-    """Clean settings don't trigger a migration save."""
+async def test_clean_legacy_settings_are_saved_once_for_site_migration(store):
+    """A clean legacy store is persisted once when its compatibility site is added."""
     store._store.async_load = AsyncMock(
         return_value={"rooms": {}, "settings": {"outdoor_temp_sensor": "sensor.outdoor"}}
     )
     await store.async_load()
-    assert not store._store.async_save.called
+    store._store.async_save.assert_awaited_once()
+    assert store._store.async_save.await_args.args[0]["settings"]["default_site_id"] == "default"
 
 
 @pytest.mark.asyncio
@@ -537,8 +538,8 @@ async def test_migration_legacy_room_gets_devices(store):
 
 
 @pytest.mark.asyncio
-async def test_migration_room_with_devices_not_saved(store):
-    """Room already having 'devices' key does not trigger migration save."""
+async def test_room_with_devices_is_saved_for_site_migration(store):
+    """An otherwise-current legacy room is persisted once with its default site."""
     stored_data = {
         "rooms": {
             "wohnzimmer": {
@@ -553,8 +554,9 @@ async def test_migration_room_with_devices_not_saved(store):
     store._store.async_load = AsyncMock(return_value=stored_data)
     await store.async_load()
 
-    # No migration save needed
-    assert not store._store.async_save.called
+    store._store.async_save.assert_awaited_once()
+    saved = store._store.async_save.await_args.args[0]
+    assert saved["rooms"]["wohnzimmer"]["site_id"] == "default"
 
 
 @pytest.mark.asyncio

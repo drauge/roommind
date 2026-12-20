@@ -280,6 +280,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, config_entry: 
     settings = store.get_settings()
     rooms_config = store.get_rooms()
     aliases = _person_aliases(settings, rooms_config)
+    site_aliases = {site_id: f"site_{index}" for index, site_id in enumerate(store.get_sites(), start=1)}
     live_states = coordinator.rooms if coordinator else {}
 
     # Build per-room diagnostics
@@ -305,6 +306,8 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, config_entry: 
             "n_observations": 0,
         }
         live_diag.update({k: v for k, v in live.items() if k not in ("area_id", "current_temp_raw")})
+        if "site_id" in live_diag:
+            live_diag["site_id"] = site_aliases.get(live_diag["site_id"], "site_unknown")
         live_diag["ignore_presence"] = config.get("ignore_presence", False)
 
         # Sensor entity availability
@@ -358,8 +361,11 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, config_entry: 
                     live_diag["schedule_entity"] = sched_eid
                     live_diag["schedule_state"] = ss.state if ss else "not_found"
 
+        safe_config = _with_person_aliases(config, aliases)
+        if "site_id" in safe_config:
+            safe_config["site_id"] = site_aliases.get(safe_config["site_id"], "site_unknown")
         room_diag: dict[str, Any] = {
-            "config": _with_person_aliases(config, aliases),
+            "config": safe_config,
             "live": live_diag,
         }
 
@@ -412,7 +418,13 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, config_entry: 
         "humidity": coordinator.outdoor_humidity if coordinator else None,
     }
     if coordinator:
-        forecast = coordinator._weather_manager._outdoor_forecast
+        runtimes = getattr(coordinator, "_site_runtimes", None)
+        if isinstance(runtimes, dict):
+            runtime = runtimes.get(store.get_default_site_id())
+            forecast = runtime.environment.forecast if runtime is not None else ()
+        else:
+            # Compatibility for older coordinators and lightweight diagnostic tests.
+            forecast = coordinator._weather_manager._outdoor_forecast
         outdoor["forecast_available"] = bool(forecast)
         outdoor["forecast_points"] = len(forecast) if forecast else 0
 
@@ -457,6 +469,28 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, config_entry: 
     if coordinator:
         valve = _build_valve_state(coordinator)
 
+    safe_settings = _with_person_aliases(settings, aliases)
+    for private_key in (
+        "presence_entities",
+        "mold_notification_targets",
+        "mold_prevention_notify_targets",
+    ):
+        safe_settings.pop(private_key, None)
+    safe_sites = {
+        site_aliases[site_id]: {
+            "name": site_aliases[site_id],
+            "time_zone": site.get("time_zone"),
+            "latitude": round(float(site.get("latitude", 0))),
+            "longitude": round(float(site.get("longitude", 0))),
+            "weather_configured": bool(site.get("weather_entity")),
+            "outdoor_sensor_configured": bool(site.get("outdoor_temp_sensor")),
+            "presence_configured": bool(site.get("presence_persons") or site.get("presence_entities")),
+            "price_configured": bool(site.get("price_entity")),
+            "climate_control_active": site.get("climate_control_active", True),
+        }
+        for site_id, site in store.get_sites().items()
+    }
+
     return {
         "schema_version": DIAGNOSTICS_SCHEMA_VERSION,
         "integration": {
@@ -470,7 +504,8 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, config_entry: 
             "latitude": round(hass.config.latitude),
             "longitude": round(hass.config.longitude),
         },
-        "settings": {"control_mode": DEFAULT_CONTROL_MODE, **_with_person_aliases(settings, aliases)},
+        "settings": {"control_mode": DEFAULT_CONTROL_MODE, **safe_settings},
+        "sites": safe_sites,
         "rooms": rooms_diag,
         "outdoor": outdoor,
         "recent_history": recent_history,

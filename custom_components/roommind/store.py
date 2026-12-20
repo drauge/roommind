@@ -24,6 +24,15 @@ from .const import (
     DOMAIN,
     OVERRIDE_DURATION_SCHEDULE,
 )
+from .sites import (
+    DEFAULT_SITE_ID,
+    SITE_SCOPED_SETTING_KEYS,
+    SiteValidationError,
+    default_site,
+    resolved_site_id,
+    validate_site,
+    validate_site_id,
+)
 from .utils.device_utils import (
     devices_to_legacy,
     ensure_room_has_devices,
@@ -103,6 +112,7 @@ class RoomMindStore:
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialise the store."""
+        self._hass = hass
         self._store: Store[dict] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._data: dict[str, dict] = {}
         self._settings: dict = {}
@@ -120,10 +130,40 @@ class RoomMindStore:
         self._thermal_data = stored.get("thermal_data", {}) if stored else {}
 
         # One-time migrations (combined into single pass + single save)
+        sites_migrated = False
+        if not isinstance(self._settings.get("sites"), dict) or not self._settings["sites"]:
+            site = default_site(self._hass, self._settings)
+            self._settings["sites"] = {DEFAULT_SITE_ID: site}
+            self._settings["default_site_id"] = DEFAULT_SITE_ID
+            self._settings["site_order"] = [DEFAULT_SITE_ID]
+            sites_migrated = True
+
+        sites: dict[str, dict] = self._settings["sites"]
+        validated_sites: dict[str, dict] = {}
+        for site_id, raw in sites.items():
+            validated_sites[site_id] = validate_site(site_id, raw)
+        self._settings["sites"] = validated_sites
+        default_id = self._settings.get("default_site_id")
+        if default_id not in validated_sites:
+            default_id = next(iter(validated_sites))
+            self._settings["default_site_id"] = default_id
+            sites_migrated = True
+        order = [site_id for site_id in self._settings.get("site_order", []) if site_id in validated_sites]
+        order.extend(site_id for site_id in validated_sites if site_id not in order)
+        if order != self._settings.get("site_order"):
+            self._settings["site_order"] = order
+            sites_migrated = True
+
         device_migrated = 0
         hp_migrated = 0
         override_migrated = 0
         for room in self._data.values():
+            site_id = resolved_site_id(room, self._settings)
+            if site_id not in validated_sites:
+                site_id = default_id
+            if room.get("site_id") != site_id:
+                room["site_id"] = site_id
+                sites_migrated = True
             if "devices" not in room:
                 ensure_room_has_devices(room)
                 device_migrated += 1
@@ -137,8 +177,10 @@ class RoomMindStore:
                 _migrate_override_fields(room)
                 override_migrated += 1
         orphan_settings_removed = [k for k in _ORPHAN_SETTINGS_KEYS if self._settings.pop(k, None) is not None]
-        if device_migrated or hp_migrated or override_migrated or orphan_settings_removed:
+        if sites_migrated or device_migrated or hp_migrated or override_migrated or orphan_settings_removed:
             await self._async_save()
+        if sites_migrated:
+            _LOGGER.info("Migrated RoomMind configuration to site-aware storage")
         if device_migrated:
             _LOGGER.info("Migrated %d room(s) to unified device model", device_migrated)
         if hp_migrated:
@@ -172,13 +214,99 @@ class RoomMindStore:
 
     def get_settings(self) -> dict:
         """Return a deep copy of global settings."""
-        return copy.deepcopy(dict(self._settings))
+        settings = copy.deepcopy(dict(self._settings))
+        settings.pop("sites", None)
+        settings.pop("site_order", None)
+        settings.pop("default_site_id", None)
+        return settings
+
+    def get_sites(self) -> dict[str, dict]:
+        """Return sites in configured display order."""
+        sites = self._settings.get("sites", {})
+        ordered = self._settings.get("site_order", [])
+        return copy.deepcopy({site_id: sites[site_id] for site_id in ordered if site_id in sites})
+
+    def get_site(self, site_id: str) -> dict | None:
+        """Return one site, or None when unknown."""
+        site = self._settings.get("sites", {}).get(site_id)
+        return copy.deepcopy(site) if site is not None else None
+
+    def get_default_site_id(self) -> str:
+        """Return the configured default site ID."""
+        return str(self._settings.get("default_site_id", DEFAULT_SITE_ID))
+
+    def get_room_site_id(self, room: dict) -> str:
+        """Return the valid site owning a room."""
+        site_id = resolved_site_id(room, self._settings)
+        return site_id if site_id in self._settings.get("sites", {}) else self.get_default_site_id()
 
     async def async_save_settings(self, changes: dict) -> dict:
         """Merge changes into global settings and persist."""
         self._settings.update(changes)
+        # Existing clients edit the default site's legacy aliases. Keep both
+        # representations synchronized during the compatibility period.
+        scoped = {key: changes[key] for key in SITE_SCOPED_SETTING_KEYS if key in changes}
+        if scoped:
+            default_id = self.get_default_site_id()
+            sites = self._settings.get("sites", {})
+            if default_id in sites:
+                sites[default_id].update(scoped)
         await self._async_save()
-        return dict(self._settings)
+        return self.get_settings()
+
+    async def async_save_site(self, site_id: str, config: dict, *, make_default: bool = False) -> dict:
+        """Create or replace a validated site atomically."""
+        validate_site_id(site_id)
+        current = self.get_site(site_id) or {}
+        candidate = validate_site(site_id, {**current, **config, "site_id": site_id})
+        new_settings = copy.deepcopy(self._settings)
+        sites = new_settings.setdefault("sites", {})
+        sites[site_id] = candidate
+        order = new_settings.setdefault("site_order", [])
+        if site_id not in order:
+            order.append(site_id)
+        if make_default:
+            new_settings["default_site_id"] = site_id
+        if new_settings.get("default_site_id") == site_id:
+            for key in SITE_SCOPED_SETTING_KEYS:
+                if key in candidate:
+                    new_settings[key] = copy.deepcopy(candidate[key])
+        await self._store.async_save(
+            {"rooms": self._data, "settings": new_settings, "thermal_data": self._thermal_data}
+        )
+        self._settings = new_settings
+        return copy.deepcopy(candidate)
+
+    async def async_delete_site(self, site_id: str) -> None:
+        """Delete an unreferenced non-default site without cascading changes."""
+        validate_site_id(site_id)
+        sites = self._settings.get("sites", {})
+        if site_id not in sites:
+            raise KeyError(site_id)
+        if site_id == self.get_default_site_id():
+            raise SiteValidationError("The default site cannot be deleted")
+        room_refs = [area_id for area_id, room in self._data.items() if self.get_room_site_id(room) == site_id]
+        if room_refs:
+            raise SiteValidationError(f"Site is used by rooms: {', '.join(sorted(room_refs))}")
+        new_settings = copy.deepcopy(self._settings)
+        del new_settings["sites"][site_id]
+        new_settings["site_order"] = [value for value in new_settings.get("site_order", []) if value != site_id]
+        await self._store.async_save(
+            {"rooms": self._data, "settings": new_settings, "thermal_data": self._thermal_data}
+        )
+        self._settings = new_settings
+
+    async def async_reorder_sites(self, site_order: list[str]) -> None:
+        """Persist a complete, duplicate-free site order."""
+        sites = set(self._settings.get("sites", {}))
+        if len(site_order) != len(set(site_order)) or set(site_order) != sites:
+            raise SiteValidationError("site_order must contain every site exactly once")
+        new_settings = copy.deepcopy(self._settings)
+        new_settings["site_order"] = list(site_order)
+        await self._store.async_save(
+            {"rooms": self._data, "settings": new_settings, "thermal_data": self._thermal_data}
+        )
+        self._settings = new_settings
 
     def get_thermal_data(self) -> dict:
         """Return a deep copy of thermal learning data."""
@@ -250,6 +378,7 @@ class RoomMindStore:
         eco_heat = config.get("eco_heat", config.get("eco_temp", DEFAULT_ECO_HEAT))
         room = {
             "area_id": area_id,
+            "site_id": config.get("site_id", self.get_default_site_id()),
             "devices": config.get("devices", []),
             "temperature_sensor": config.get("temperature_sensor", ""),
             "humidity_sensor": config.get("humidity_sensor", ""),
@@ -344,6 +473,9 @@ class RoomMindStore:
 
     async def async_save_room(self, area_id: str, config: dict) -> dict:
         """Create or update room configuration for an area."""
+        site_id = config.get("site_id")
+        if site_id is not None and site_id not in self._settings.get("sites", {}):
+            raise SiteValidationError(f"Unknown site '{site_id}'")
         if area_id in self._data:
             room = self._merge_room(area_id, config)
         else:

@@ -99,6 +99,7 @@ export class RoomMindPanel extends LitElement {
   @state() private _groupByFloor = false;
   @state() private _floorOrder: string[] = [];
   @state() private _haFloorOrder: string[] = [];
+  @state() private _siteNames: Record<string, string> = {};
   @state() private _editing = false;
   @state() private _elementsLoaded = false;
   @state() private _settingsCategory = "";
@@ -620,6 +621,7 @@ export class RoomMindPanel extends LitElement {
       .floorOrder=${common.floorOrder}
       .controlMode=${common.controlMode}
       .climateControlActive=${common.climateControlActive}
+      .siteNames=${this._siteNames}
       .summary=${summary}
       @area-selected=${this._onAreaSelected}
       @room-updated=${this._onRoomUpdated}
@@ -702,6 +704,7 @@ export class RoomMindPanel extends LitElement {
         group_by_floor: boolean;
         floor_order?: string[];
         ha_floor_order?: string[];
+        site_names?: Record<string, string>;
         control_mode: "mpc" | "bangbang";
         climate_control_active: boolean;
         presence_enabled: boolean;
@@ -740,6 +743,7 @@ export class RoomMindPanel extends LitElement {
         this._floorOrder = result.floor_order ?? [];
       }
       this._haFloorOrder = result.ha_floor_order ?? [];
+      this._siteNames = result.site_names ?? {};
       this._outdoorTemp = result.outdoor_temp ?? null;
       this._controlMode = result.control_mode ?? "mpc";
       this._climateControlActive = result.climate_control_active ?? true;

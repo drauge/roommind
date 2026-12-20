@@ -38,6 +38,10 @@ async def async_setup_entry(
         RoomMindVacationSwitch(coordinator),
         RoomMindGlobalClimateControlSwitch(coordinator),
     ]
+    for site_id in store.get_sites():
+        entities.append(RoomMindSiteClimateControlSwitch(coordinator, site_id))
+        entities.append(RoomMindSiteVacationSwitch(coordinator, site_id))
+        coordinator._site_switch_ids.add(site_id)
 
     rooms = rooms_with_area(hass, store.get_rooms())
     for area_id, room in rooms.items():
@@ -176,4 +180,71 @@ class RoomMindGlobalClimateControlSwitch(CoordinatorEntity, SwitchEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         store = self.coordinator.hass.data[DOMAIN]["store"]
         await store.async_save_settings({"climate_control_active": False})
+        await self.coordinator.async_request_refresh()
+
+
+class RoomMindSiteClimateControlSwitch(CoordinatorEntity, SwitchEntity):
+    """Independent climate-control master for one immutable site ID."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: RoomMindCoordinator, site_id: str) -> None:
+        super().__init__(coordinator)
+        self._site_id = site_id
+        self._attr_unique_id = f"{DOMAIN}_site_{site_id}_climate_control"
+        site = coordinator.hass.data[DOMAIN]["store"].get_site(site_id) or {}
+        self._attr_name = f"{site.get('name', site_id)} Climate Control"
+        self._attr_icon = "mdi:home-thermometer"
+
+    @property
+    def is_on(self) -> bool:
+        site = self.coordinator.hass.data[DOMAIN]["store"].get_site(self._site_id)
+        return bool(site and site.get("climate_control_active", True))
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._async_set(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._async_set(False)
+
+    async def _async_set(self, enabled: bool) -> None:
+        store = self.coordinator.hass.data[DOMAIN]["store"]
+        site = store.get_site(self._site_id)
+        if site is None:
+            return
+        await store.async_save_site(self._site_id, {**site, "climate_control_active": enabled})
+        await self.coordinator.async_request_refresh()
+
+
+class RoomMindSiteVacationSwitch(CoordinatorEntity, SwitchEntity):
+    """Stable vacation control for one site."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: RoomMindCoordinator, site_id: str) -> None:
+        super().__init__(coordinator)
+        self._site_id = site_id
+        self._attr_unique_id = f"{DOMAIN}_site_{site_id}_vacation"
+        site = coordinator.hass.data[DOMAIN]["store"].get_site(site_id) or {}
+        self._attr_name = f"{site.get('name', site_id)} Vacation Mode"
+        self._attr_icon = "mdi:beach"
+
+    @property
+    def is_on(self) -> bool:
+        site = self.coordinator.hass.data[DOMAIN]["store"].get_site(self._site_id)
+        vacation_until = site.get("vacation_until") if site else None
+        return bool(vacation_until is not None and time.time() < vacation_until)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._async_set(VACATION_SENTINEL_UNTIL)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._async_set(None)
+
+    async def _async_set(self, vacation_until: float | None) -> None:
+        store = self.coordinator.hass.data[DOMAIN]["store"]
+        site = store.get_site(self._site_id)
+        if site is None:
+            return
+        await store.async_save_site(self._site_id, {**site, "vacation_until": vacation_until})
         await self.coordinator.async_request_refresh()

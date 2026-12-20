@@ -3457,7 +3457,11 @@ async def _run_group(hass, mock_config_entry, group, master_state, temp, rooms=N
     """One cycle with a heating (temp 18) or idle (temp 22) living room and the group's master."""
     rooms = rooms or {"living_room_abc12345": _room_with_device("living_room_abc12345", "climate.living_trv")}
     store = _make_store_mock(rooms)
-    store.get_settings.return_value = {"climate_control_active": True, "compressor_groups": [group]}
+    store.get_settings.return_value = {
+        "climate_control_active": True,
+        "compressor_groups": [group],
+        "outdoor_temp_sensor": "sensor.outdoor_temp",
+    }
     base_get = make_mock_states_get(temp=temp, extra=extra)
     master = group["master_entity"]
     hass.states.get = MagicMock(side_effect=lambda eid: master_state if eid == master else base_get(eid))
@@ -3941,7 +3945,11 @@ async def _run_group_keep(hass, mock_config_entry, group, coordinator, ok=False)
     states_get = make_mock_states_get(temp="18.0")
     master = group["master_entity"]
     store = _make_store_mock({"living_room_abc12345": _room_with_device("living_room_abc12345", "climate.living_trv")})
-    store.get_settings.return_value = {"climate_control_active": True, "compressor_groups": [group]}
+    store.get_settings.return_value = {
+        "climate_control_active": True,
+        "compressor_groups": [group],
+        "outdoor_temp_sensor": "sensor.outdoor_temp",
+    }
     hass.data = {"roommind": {"store": store}}
     hass.states.get = MagicMock(side_effect=lambda eid: _switch_state("off") if eid == master else states_get(eid))
     if ok:

@@ -204,6 +204,7 @@ export type MasterOffMode = "off" | "temperature";
 
 export interface RoomConfig {
   area_id: string;
+  site_id?: string;
   thermostats: string[];
   acs: string[];
   devices?: DeviceConfig[];
@@ -292,6 +293,46 @@ export interface RoomConfig {
   live?: RoomLiveData;
 }
 
+export interface SiteConfig {
+  site_id: string;
+  name: string;
+  time_zone: string;
+  latitude: number;
+  longitude: number;
+  weather_entity: string;
+  outdoor_temp_sensor: string;
+  outdoor_humidity_sensor: string;
+  flow_temp_sensor: string;
+  price_entity: string;
+  outdoor_cooling_min: number;
+  outdoor_heating_max: number;
+  climate_control_active: boolean;
+  vacation_temp: number;
+  vacation_until: number | null;
+  presence_enabled: boolean;
+  presence_persons: string[];
+  presence_entities: string[];
+  presence_away_action: PresenceAwayAction;
+  presence_clears_override: boolean;
+  presence_ends_override: boolean;
+  schedule_off_action: "eco" | "off";
+  outdoor_unavailable_notify: boolean;
+  compressor_groups: CompressorGroup[];
+  mold_notifications_enabled: boolean;
+  mold_notification_cooldown: number;
+  mold_notification_targets: NotificationTarget[];
+  mold_prevention_notify_enabled: boolean;
+  mold_prevention_notify_targets: NotificationTarget[];
+  battery_notify_enabled: boolean;
+  room_count?: number;
+  status?: {
+    environment_available?: boolean;
+    outdoor_temp_source?: string;
+    presence_state?: "home" | "away" | "unknown";
+    price_status?: PriceStatus | null;
+  };
+}
+
 /** What RoomMind reads from the price source (rooms/list ``price_status``). */
 export interface PriceStatus {
   entity_id: string;
@@ -377,7 +418,12 @@ export interface HomeAssistant {
   language: string;
   /** Profile settings; `time_format` is "language", "system", "12" or "24", `time_zone` "local" or "server". */
   locale?: { language: string; time_format?: string; time_zone?: string };
-  config: { unit_system: { temperature: string }; time_zone?: string };
+  config: {
+    unit_system: { temperature: string };
+    time_zone?: string;
+    latitude?: number;
+    longitude?: number;
+  };
   user?: { is_admin: boolean; name?: string };
   connection?: HassConnection;
   /** Translated state as Home Assistant shows it (e.g. "Heizen"); missing in old releases. */

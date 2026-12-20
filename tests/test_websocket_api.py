@@ -15,14 +15,18 @@ from custom_components.roommind.websocket_api import (
     _safe_float,
     websocket_covers_clear_override,
     websocket_delete_room,
+    websocket_delete_site,
     websocket_get_analytics,
     websocket_get_diagnostics,
     websocket_get_settings,
     websocket_list_rooms,
+    websocket_list_sites,
     websocket_override_clear,
     websocket_override_set,
+    websocket_reorder_sites,
     websocket_save_room,
     websocket_save_settings,
+    websocket_save_site,
     websocket_thermal_reset,
     websocket_thermal_reset_all,
 )
@@ -34,6 +38,10 @@ from custom_components.roommind.websocket_api import (
 _list_rooms = websocket_list_rooms.__wrapped__
 _save_room = websocket_save_room.__wrapped__
 _delete_room = websocket_delete_room.__wrapped__.__wrapped__
+_delete_site = websocket_delete_site.__wrapped__.__wrapped__
+_list_sites = websocket_list_sites.__wrapped__.__wrapped__
+_reorder_sites = websocket_reorder_sites.__wrapped__.__wrapped__
+_save_site = websocket_save_site.__wrapped__.__wrapped__
 _override_set = websocket_override_set.__wrapped__
 _override_clear = websocket_override_clear.__wrapped__
 _get_settings = websocket_get_settings.__wrapped__
@@ -120,6 +128,105 @@ async def test_list_rooms_empty(ws_hass, store, connection):
             "mold_prevention_intensity": "medium",
         },
     )
+
+
+def _site_message(site_id: str, name: str, **changes: object) -> dict[str, object]:
+    message: dict[str, object] = {
+        "type": "roommind/sites/save",
+        "site_id": site_id,
+        "name": name,
+        "time_zone": "Europe/Amsterdam",
+        "latitude": 52.37,
+        "longitude": 4.9,
+        "make_default": False,
+    }
+    message.update(changes)
+    return message
+
+
+@pytest.mark.asyncio
+async def test_site_admin_api_crud_reorder_and_safe_delete(ws_hass, store, connection):
+    """The strict admin API persists order and never cascades a referenced-site delete."""
+    await store.async_load()
+    await _save_site(ws_hass, connection, {"id": 40, **_site_message("ams", "Amsterdam")})
+    assert store.get_site("ams")["time_zone"] == "Europe/Amsterdam"
+
+    connection.send_result.reset_mock()
+    await _list_sites(ws_hass, connection, {"id": 41, "type": "roommind/sites/list"})
+    listed = connection.send_result.call_args.args[1]
+    assert [site["site_id"] for site in listed["sites"]] == ["default", "ams"]
+
+    await _reorder_sites(
+        ws_hass,
+        connection,
+        {"id": 42, "type": "roommind/sites/reorder", "site_order": ["ams", "default"]},
+    )
+    assert list(store.get_sites()) == ["ams", "default"]
+
+    await store.async_save_room("living", {"site_id": "ams"})
+    await _delete_site(ws_hass, connection, {"id": 43, "type": "roommind/sites/delete", "site_id": "ams"})
+    assert connection.send_error.call_args.args[1] == "site_in_use"
+    assert store.get_room("living")["site_id"] == "ams"
+
+
+@pytest.mark.asyncio
+async def test_save_site_rejects_bad_zone_and_cross_site_entity_reuse(ws_hass, store, connection):
+    await store.async_load()
+    await _save_site(
+        ws_hass,
+        connection,
+        {"id": 44, **_site_message("bad", "Bad", time_zone="Europe/Nowhere")},
+    )
+    assert connection.send_error.call_args.args[1] == "invalid_format"
+
+    connection.send_error.reset_mock()
+    await store.async_save_site(
+        "ams",
+        {
+            "site_id": "ams",
+            "name": "Amsterdam",
+            "time_zone": "Europe/Amsterdam",
+            "latitude": 52.37,
+            "longitude": 4.9,
+        },
+    )
+    await _save_room(
+        ws_hass,
+        connection,
+        {
+            "id": 45,
+            "type": "roommind/rooms/save",
+            "area_id": "default_room",
+            "thermostats": ["climate.shared"],
+        },
+    )
+    await _save_room(
+        ws_hass,
+        connection,
+        {
+            "id": 46,
+            "type": "roommind/rooms/save",
+            "area_id": "ams_room",
+            "site_id": "ams",
+            "thermostats": ["climate.shared"],
+        },
+    )
+    assert connection.send_error.call_args.args[1] == "cross_site_entity"
+
+
+def test_site_schema_is_strict_about_domains_and_unknown_fields():
+    import voluptuous as vol
+
+    schema = websocket_save_site._ws_schema
+    valid = {"id": 1, **_site_message("ams", "Amsterdam")}
+    assert schema({**valid, "weather_entity": "weather.ams"})["site_id"] == "ams"
+    for invalid in (
+        {"weather_entity": "sensor.not_weather"},
+        {"outdoor_temp_sensor": "weather.not_a_sensor"},
+        {"surprise": True},
+    ):
+        with pytest.raises(vol.Invalid):
+            schema({**valid, **invalid})
 
 
 @pytest.mark.asyncio
@@ -2036,14 +2143,14 @@ async def test_analytics_model_has_occupancy_sensors_false(ws_hass, store, conne
 
 
 def test_register_websocket_commands(hass):
-    """async_register_websocket_commands registers all 13 commands."""
+    """async_register_websocket_commands registers all commands."""
     from unittest.mock import patch
 
     from custom_components.roommind.websocket_api import async_register_websocket_commands
 
     with patch("custom_components.roommind.websocket_api.websocket_api.async_register_command") as mock_reg:
         async_register_websocket_commands(hass)
-        assert mock_reg.call_count == 13
+        assert mock_reg.call_count == 17
 
 
 @pytest.mark.asyncio

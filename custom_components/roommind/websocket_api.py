@@ -58,6 +58,7 @@ from .services.analytics_service import (
     _safe_float,  # noqa: F401 - re-exported for tests
     build_analytics_data,
 )
+from .sites import SiteRuntime, SiteValidationError
 from .utils.area_utils import REST_SWITCHED_OFF, ha_floor_order, rooms_with_area, rooms_without_area
 from .utils.device_utils import (
     COIL_DRY_INHERIT,
@@ -79,7 +80,14 @@ from .utils.device_utils import (
     ValveEntities,
     get_valve_entities,
 )
-from .utils.schedule_utils import mask_override_band, next_schedule_change, override_preset_band
+from .utils.schedule_utils import (
+    get_active_schedule_entity,
+    mask_override_band,
+    next_schedule_change,
+    next_schedule_change_from_blocks,
+    override_preset_band,
+    read_schedule_blocks,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -144,6 +152,7 @@ def _get_coordinator(hass: HomeAssistant) -> RoomMindCoordinator | None:
 
 
 _ROOM_SAVE_FIELDS = (
+    "site_id",
     "thermostats",
     "acs",
     "devices",
@@ -215,6 +224,88 @@ _ROOM_SAVE_FIELDS = (
     "mold_enabled",
     "mold_prevention_intensity",
 )
+
+_SITE_SENSOR = vol.Any("", vol.Match(r"^(sensor|input_number)\.[a-z0-9_]+$"))
+_SITE_WEATHER = vol.Any("", vol.Match(r"^weather\.[a-z0-9_]+$"))
+_SITE_PRICE = vol.Any("", vol.Match(r"^(sensor|binary_sensor|input_boolean)\.[a-z0-9_]+$"))
+_SITE_PRESENCE = vol.Match(r"^(binary_sensor|input_boolean)\.[a-z0-9_]+$")
+_SITE_ID = vol.All(str, vol.Length(min=1, max=64), vol.Match(r"^[a-z][a-z0-9_]{0,63}$"))
+
+
+def _room_controllable_entities(room: dict) -> set[str]:
+    """Entities whose ownership may not cross a site boundary."""
+    entities = {device.get("entity_id", "") for device in room.get("devices", [])}
+    entities.update(room.get("thermostats") or [])
+    entities.update(room.get("acs") or [])
+    for field in ("covers",):
+        entities.update(room.get(field) or [])
+    for field in ("ventilation_entity", "dehumidifier_entity", "humidifier_entity", "room_fan_entity"):
+        entities.add(room.get(field, ""))
+    return {entity_id for entity_id in entities if entity_id}
+
+
+def _cross_site_room_error(store: RoomMindStore, area_id: str, candidate: dict) -> str | None:
+    """Reject controllable entities owned by a room in another site."""
+    site_id = store.get_room_site_id(candidate)
+    candidate_entities = _room_controllable_entities(candidate)
+    for other_id, other in store.get_rooms().items():
+        if other_id == area_id or store.get_room_site_id(other) == site_id:
+            continue
+        overlap = candidate_entities & _room_controllable_entities(other)
+        if overlap:
+            entity_id = sorted(overlap)[0]
+            owner = store.get_room_site_id(other)
+            return f"Controllable entity '{entity_id}' is already assigned to site '{owner}'"
+    return None
+
+
+def _site_group_error(hass: HomeAssistant, store: RoomMindStore, site_id: str, groups: list[dict]) -> str | None:
+    """Reject groups whose members or shared devices cross site boundaries."""
+    group_ids = [group.get("id", "") for group in groups]
+    if len(group_ids) != len(set(group_ids)):
+        return "Compressor group IDs must be unique"
+    all_members = [member for group in groups for member in group.get("members", [])]
+    if len(all_members) != len(set(all_members)):
+        return "A climate entity cannot be in multiple compressor groups"
+    masters = [group.get("master_entity", "") for group in groups if group.get("master_entity")]
+    if len(masters) != len(set(masters)):
+        return "A master entity cannot be assigned to multiple groups"
+    member_sites: dict[str, set[str]] = {}
+    for room in store.get_rooms().values():
+        owner = store.get_room_site_id(room)
+        for entity_id in _room_controllable_entities(room):
+            member_sites.setdefault(entity_id, set()).add(owner)
+    for group in groups:
+        master = group.get("master_entity", "")
+        if master:
+            if master.partition(".")[0] not in MASTER_ENTITY_DOMAINS or _is_roommind_entity(hass, master):
+                return f"Master entity '{master}' must be a climate, switch or input_boolean entity"
+            if master in group.get("members", []) or master in all_members:
+                return f"Master entity '{master}' cannot also be a group member"
+        for other_id, other in store.get_sites().items():
+            if other_id != site_id and any(
+                group.get("id") == existing.get("id") for existing in other.get("compressor_groups", [])
+            ):
+                return f"Compressor group ID '{group.get('id')}' is already used by site '{other_id}'"
+        for member in group.get("members", []):
+            owners = member_sites.get(member, set())
+            if owners and owners != {site_id}:
+                return f"Group member '{member}' belongs to another site"
+        for field in ("master_entity", "action_script"):
+            entity_id = group.get(field, "")
+            if not entity_id:
+                continue
+            for other_id, other in store.get_sites().items():
+                if other_id == site_id:
+                    continue
+                reused = any(
+                    entity_id in (g.get("master_entity", ""), g.get("action_script", ""))
+                    for g in other.get("compressor_groups", [])
+                )
+                if reused:
+                    return f"Shared entity '{entity_id}' is already assigned to site '{other_id}'"
+    return None
+
 
 # Same limits as the room climate entity; also turns away nan/inf
 _TARGET_TEMP = vol.All(vol.Coerce(float), vol.Range(min=MIN_TARGET_TEMP, max=MAX_TARGET_TEMP))
@@ -399,7 +490,6 @@ async def websocket_list_rooms(
 
     # Outdoor temperature availability gates EKF training (#301).  Surface the
     # paused state per room so the frontend can show an explanatory badge.
-    outdoor_available = coordinator is not None and coordinator.outdoor_temp_effective is not None
     settings = store.get_settings()
     learning_disabled = set(settings.get("learning_disabled_rooms", []))
     boost_anchors = settings.get("boost_applied_at", {})
@@ -411,6 +501,14 @@ async def websocket_list_rooms(
     for area_id, room_config in rooms.items():
         room_data = dict(room_config)
         live = live_states.get(area_id, {})
+        runtime_candidate = coordinator.site_runtime_for_room(room_config) if coordinator else None
+        runtime = runtime_candidate if isinstance(runtime_candidate, SiteRuntime) else None
+        room_settings = dict(runtime.settings) if runtime is not None else settings
+        outdoor_available = (
+            runtime.environment.available
+            if runtime is not None
+            else bool(coordinator and coordinator.outdoor_temp_effective is not None)
+        )
         # Managed Mode rooms train too (on the device reading), only outdoor areas never do.
         if not outdoor_available and area_id not in learning_disabled and not room_config.get("is_outdoor", False):
             learning_paused_reason: str | None = "outdoor_unavailable"
@@ -429,7 +527,7 @@ async def websocket_list_rooms(
             "window_open": live.get("window_open", False),
             **build_override_live(
                 room_config,
-                suppressed=is_override_suppressed(room_config, settings, live.get("presence_away", False)),
+                suppressed=is_override_suppressed(room_config, room_settings, live.get("presence_away", False)),
             ),
             "active_schedule_index": live.get("active_schedule_index", -1),
             "confidence": live.get("confidence"),
@@ -493,53 +591,54 @@ async def websocket_list_rooms(
     vacation_until = settings.get("vacation_until")
     vacation_active = bool(vacation_until and time.time() < vacation_until)
 
-    connection.send_result(
-        msg["id"],
-        {
-            "rooms": result,
-            "rooms_without_area": [
-                {"area_id": area_id, "display_name": room.get("display_name", "")}
-                for area_id, room in rooms_without_area(hass, stored).items()
-            ],
-            # Countdowns in the browser compare against this, not against the device's own clock
-            "server_time": time.time(),
-            "outdoor_temp": coordinator.outdoor_temp_effective if coordinator else None,
-            "outdoor_humidity": coordinator.outdoor_humidity if coordinator else None,
-            "vacation_active": vacation_active,
-            "vacation_temp": settings.get("vacation_temp") if vacation_active else None,
-            "vacation_until": vacation_until if vacation_active else None,
-            "hidden_rooms": settings.get("hidden_rooms", []),
-            "room_order": settings.get("room_order", []),
-            "group_by_floor": settings.get("group_by_floor", False),
-            "floor_order": settings.get("floor_order", []),
-            "ha_floor_order": ha_floor_order(hass),
-            "control_mode": settings.get("control_mode", DEFAULT_CONTROL_MODE),
-            "climate_control_active": settings.get("climate_control_active", True),
-            "presence_enabled": settings.get("presence_enabled", False),
-            "price_entity": settings.get("price_entity", ""),
-            "price_status": coordinator.price_status() if coordinator else None,
-            "outdoor_heating_max": settings.get("outdoor_heating_max", DEFAULT_OUTDOOR_HEATING_MAX),
-            "presence_persons": settings.get("presence_persons", []),
-            "presence_away_action": settings.get("presence_away_action", "eco"),
-            "presence_clears_override": settings.get("presence_clears_override", False),
-            "presence_ends_override": settings.get("presence_ends_override", False),
-            "schedule_off_action": settings.get("schedule_off_action", "eco"),
-            "anyone_home": _compute_anyone_home(hass, settings),
-            "valve_protection_enabled": settings.get("valve_protection_enabled", False),
-            "coil_dry_enabled": settings.get("coil_dry_enabled", False),
-            "coil_dry_minutes": settings.get("coil_dry_minutes", DEFAULT_COIL_DRY_MINUTES),
-            "coil_dry_mode": settings.get("coil_dry_mode", COIL_DRY_MODE_FAN_ONLY),
-            "coil_dry_fan_mode": settings.get("coil_dry_fan_mode", DEFAULT_COIL_DRY_FAN_MODE),
-            "coil_dry_min_cooling_minutes": settings.get(
-                "coil_dry_min_cooling_minutes", DEFAULT_COIL_DRY_MIN_COOLING_MINUTES
-            ),
-            "coil_dry_drain_minutes": settings.get("coil_dry_drain_minutes", DEFAULT_COIL_DRY_DRAIN_MINUTES),
-            "compressor_groups": settings.get("compressor_groups", []),
-            "mold_detection_enabled": settings.get("mold_detection_enabled", False),
-            "mold_prevention_enabled": settings.get("mold_prevention_enabled", False),
-            "mold_prevention_intensity": settings.get("mold_prevention_intensity", "medium"),
-        },
-    )
+    payload = {
+        "rooms": result,
+        "rooms_without_area": [
+            {"area_id": area_id, "display_name": room.get("display_name", "")}
+            for area_id, room in rooms_without_area(hass, stored).items()
+        ],
+        # Countdowns in the browser compare against this, not against the device's own clock
+        "server_time": time.time(),
+        "outdoor_temp": coordinator.outdoor_temp_effective if coordinator else None,
+        "outdoor_humidity": coordinator.outdoor_humidity if coordinator else None,
+        "vacation_active": vacation_active,
+        "vacation_temp": settings.get("vacation_temp") if vacation_active else None,
+        "vacation_until": vacation_until if vacation_active else None,
+        "hidden_rooms": settings.get("hidden_rooms", []),
+        "room_order": settings.get("room_order", []),
+        "group_by_floor": settings.get("group_by_floor", False),
+        "floor_order": settings.get("floor_order", []),
+        "ha_floor_order": ha_floor_order(hass),
+        "control_mode": settings.get("control_mode", DEFAULT_CONTROL_MODE),
+        "climate_control_active": settings.get("climate_control_active", True),
+        "presence_enabled": settings.get("presence_enabled", False),
+        "price_entity": settings.get("price_entity", ""),
+        "price_status": coordinator.price_status() if coordinator else None,
+        "outdoor_heating_max": settings.get("outdoor_heating_max", DEFAULT_OUTDOOR_HEATING_MAX),
+        "presence_persons": settings.get("presence_persons", []),
+        "presence_away_action": settings.get("presence_away_action", "eco"),
+        "presence_clears_override": settings.get("presence_clears_override", False),
+        "presence_ends_override": settings.get("presence_ends_override", False),
+        "schedule_off_action": settings.get("schedule_off_action", "eco"),
+        "anyone_home": _compute_anyone_home(hass, settings),
+        "valve_protection_enabled": settings.get("valve_protection_enabled", False),
+        "coil_dry_enabled": settings.get("coil_dry_enabled", False),
+        "coil_dry_minutes": settings.get("coil_dry_minutes", DEFAULT_COIL_DRY_MINUTES),
+        "coil_dry_mode": settings.get("coil_dry_mode", COIL_DRY_MODE_FAN_ONLY),
+        "coil_dry_fan_mode": settings.get("coil_dry_fan_mode", DEFAULT_COIL_DRY_FAN_MODE),
+        "coil_dry_min_cooling_minutes": settings.get(
+            "coil_dry_min_cooling_minutes", DEFAULT_COIL_DRY_MIN_COOLING_MINUTES
+        ),
+        "coil_dry_drain_minutes": settings.get("coil_dry_drain_minutes", DEFAULT_COIL_DRY_DRAIN_MINUTES),
+        "compressor_groups": settings.get("compressor_groups", []),
+        "mold_detection_enabled": settings.get("mold_detection_enabled", False),
+        "mold_prevention_enabled": settings.get("mold_prevention_enabled", False),
+        "mold_prevention_intensity": settings.get("mold_prevention_intensity", "medium"),
+    }
+    sites = store.get_sites()
+    if len(sites) > 1 and connection.user is not None and connection.user.is_admin:
+        payload["site_names"] = {site_id: site.get("name", site_id) for site_id, site in sites.items()}
+    connection.send_result(msg["id"], payload)
 
 
 # ---------------------------------------------------------------------------
@@ -551,6 +650,7 @@ async def websocket_list_rooms(
     {
         vol.Required("type"): "roommind/rooms/save",
         vol.Required("area_id"): str,
+        vol.Optional("site_id"): _SITE_ID,
         vol.Optional("thermostats"): [str],
         vol.Optional("acs"): [str],
         vol.Optional("devices"): [
@@ -725,6 +825,27 @@ async def websocket_save_room(
     if humidity_err:
         connection.send_error(msg["id"], *humidity_err)
         return
+    candidate = {**(store.get_room(area_id) or {"area_id": area_id}), **config}
+    site_id = store.get_room_site_id(candidate)
+    if store.get_site(site_id) is None:
+        connection.send_error(msg["id"], "unknown_site", f"Unknown site '{site_id}'")
+        return
+    cross_site_error = _cross_site_room_error(store, area_id, candidate)
+    if cross_site_error:
+        connection.send_error(msg["id"], "cross_site_entity", cross_site_error)
+        return
+    current = store.get_room(area_id)
+    if current and store.get_room_site_id(current) != site_id:
+        old_site = store.get_site(store.get_room_site_id(current)) or {}
+        grouped = {member for group in old_site.get("compressor_groups", []) for member in group.get("members", [])}
+        overlap = _room_controllable_entities(current) & grouped
+        if overlap:
+            connection.send_error(
+                msg["id"],
+                "site_group_reference",
+                "Remove the room's devices from its current site's shared groups before moving it",
+            )
+            return
 
     if ("thermostats" in config or "acs" in config) and "devices" not in config:
         _LOGGER.warning(
@@ -921,7 +1042,14 @@ async def websocket_override_set(
 
     override_until = (time.time() + duration_hours * 3600) if duration_hours else None
     if msg.get("until_schedule_change"):
-        next_change = next_schedule_change(hass, room)
+        site = store.get_site(store.get_room_site_id(room)) or {}
+        schedule_entity = get_active_schedule_entity(hass, room)
+        blocks = await read_schedule_blocks(hass, schedule_entity) if schedule_entity else None
+        next_change = (
+            next_schedule_change_from_blocks(blocks, time.time(), site["time_zone"])
+            if blocks is not None and site.get("time_zone")
+            else next_schedule_change(hass, room)
+        )
         if next_change is not None and next_change > time.time():
             override_until = next_change
 
@@ -988,6 +1116,190 @@ async def websocket_override_clear(
 
 
 # ---------------------------------------------------------------------------
+# Sites
+# ---------------------------------------------------------------------------
+
+
+_SITE_GROUP_SCHEMA = {
+    vol.Required("id"): str,
+    vol.Required("name"): str,
+    vol.Required("members"): vol.All([vol.Match(r"^climate\.[a-z0-9_]+$")], vol.Length(min=1)),
+    vol.Optional("min_run_minutes", default=DEFAULT_COMPRESSOR_MIN_RUN_MINUTES): vol.All(
+        vol.Coerce(int), vol.Range(min=1, max=60)
+    ),
+    vol.Optional("min_off_minutes", default=DEFAULT_COMPRESSOR_MIN_OFF_MINUTES): vol.All(
+        vol.Coerce(int), vol.Range(min=1, max=30)
+    ),
+    vol.Optional("master_entity", default=""): str,
+    vol.Optional("conflict_resolution", default=DEFAULT_CONFLICT_RESOLUTION): vol.In(CONFLICT_RESOLUTIONS),
+    vol.Optional("action_script", default=""): vol.Any("", vol.Match(r"^script\.[a-z0-9_]+$")),
+    vol.Optional("enforce_uniform_mode", default=False): bool,
+    vol.Optional("min_rooms", default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=50)),
+    vol.Optional("start_delay_seconds", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=MAX_MASTER_DELAY_S)),
+    vol.Optional("run_on_seconds", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=MAX_MASTER_DELAY_S)),
+    vol.Optional("on_temperature", default=None): vol.Any(None, vol.Coerce(float)),
+    vol.Optional("off_temperature", default=None): vol.Any(None, vol.Coerce(float)),
+    vol.Optional("off_mode", default=MASTER_OFF_MODE_OFF): vol.In(MASTER_OFF_MODES),
+}
+
+_SITE_SAVE_SCHEMA = {
+    vol.Required("type"): "roommind/sites/save",
+    vol.Required("site_id"): _SITE_ID,
+    vol.Required("name"): vol.All(str, vol.Length(min=1, max=100)),
+    vol.Required("time_zone"): vol.All(str, vol.Length(min=1, max=100)),
+    vol.Required("latitude"): vol.Coerce(float),
+    vol.Required("longitude"): vol.Coerce(float),
+    vol.Optional("make_default", default=False): bool,
+    vol.Optional("weather_entity", default=""): _SITE_WEATHER,
+    vol.Optional("outdoor_temp_sensor", default=""): _SITE_SENSOR,
+    vol.Optional("outdoor_humidity_sensor", default=""): _SITE_SENSOR,
+    vol.Optional("flow_temp_sensor", default=""): _SITE_SENSOR,
+    vol.Optional("price_entity", default=""): _SITE_PRICE,
+    vol.Optional("outdoor_cooling_min", default=16.0): vol.Coerce(float),
+    vol.Optional("outdoor_heating_max", default=22.0): vol.Coerce(float),
+    vol.Optional("climate_control_active", default=True): bool,
+    vol.Optional("vacation_temp", default=15.0): _TARGET_TEMP,
+    vol.Optional("vacation_until", default=None): vol.Any(None, vol.Coerce(float)),
+    vol.Optional("presence_enabled", default=False): bool,
+    vol.Optional("presence_persons", default=[]): [vol.Match(r"^person\.[a-z0-9_]+$")],
+    vol.Optional("presence_entities", default=[]): vol.All([_SITE_PRESENCE], vol.Length(max=1)),
+    vol.Optional("presence_away_action", default="eco"): vol.In(["eco", "off", "away"]),
+    vol.Optional("presence_clears_override", default=False): bool,
+    vol.Optional("presence_ends_override", default=False): bool,
+    vol.Optional("schedule_off_action", default="eco"): vol.In(["eco", "off"]),
+    vol.Optional("outdoor_unavailable_notify", default=True): bool,
+    vol.Optional("compressor_groups", default=[]): [_SITE_GROUP_SCHEMA],
+    vol.Optional("mold_notifications_enabled", default=True): bool,
+    vol.Optional("mold_notification_cooldown", default=60): vol.All(vol.Coerce(int), vol.Range(min=10, max=1440)),
+    vol.Optional("mold_notification_targets", default=[]): [
+        {
+            vol.Required("entity_id"): vol.Match(r"^notify\.[a-z0-9_]+$"),
+            vol.Optional("person_entity", default=""): vol.Any("", vol.Match(r"^person\.[a-z0-9_]+$")),
+            vol.Optional("notify_when", default="always"): vol.In(["always", "home_only"]),
+        }
+    ],
+    vol.Optional("mold_prevention_notify_enabled", default=False): bool,
+    vol.Optional("mold_prevention_notify_targets", default=[]): [
+        {
+            vol.Required("entity_id"): vol.Match(r"^notify\.[a-z0-9_]+$"),
+            vol.Optional("person_entity", default=""): vol.Any("", vol.Match(r"^person\.[a-z0-9_]+$")),
+            vol.Optional("notify_when", default="always"): vol.In(["always", "home_only"]),
+        }
+    ],
+    vol.Optional("battery_notify_enabled", default=False): bool,
+}
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): "roommind/sites/list"})
+@websocket_api.async_response
+async def websocket_list_sites(
+    hass: HomeAssistant,
+    connection: ActiveConnection,
+    msg: dict,
+) -> None:
+    """List administrator-visible site configuration and status."""
+    store = hass.data[DOMAIN]["store"]
+    coordinator = _get_coordinator(hass)
+    counts: dict[str, int] = {site_id: 0 for site_id in store.get_sites()}
+    for room in store.get_rooms().values():
+        site_id = store.get_room_site_id(room)
+        counts[site_id] = counts.get(site_id, 0) + 1
+    runtime_status = coordinator.site_statuses() if coordinator else {}
+    connection.send_result(
+        msg["id"],
+        {
+            "sites": [
+                {**site, "room_count": counts.get(site_id, 0), "status": runtime_status.get(site_id, {})}
+                for site_id, site in store.get_sites().items()
+            ],
+            "default_site_id": store.get_default_site_id(),
+            "site_order": list(store.get_sites()),
+        },
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(_SITE_SAVE_SCHEMA)
+@websocket_api.async_response
+async def websocket_save_site(
+    hass: HomeAssistant,
+    connection: ActiveConnection,
+    msg: dict,
+) -> None:
+    """Create or update one site after complete validation."""
+    store = hass.data[DOMAIN]["store"]
+    site_id = msg["site_id"]
+    config = {key: value for key, value in msg.items() if key not in ("id", "type", "make_default")}
+    for field in (
+        "weather_entity",
+        "outdoor_temp_sensor",
+        "outdoor_humidity_sensor",
+        "flow_temp_sensor",
+        "price_entity",
+    ):
+        entity_id = config.get(field, "")
+        if entity_id and _is_roommind_entity(hass, entity_id):
+            connection.send_error(msg["id"], "invalid_entity", f"Cannot use RoomMind entity '{entity_id}'")
+            return
+    group_error = _site_group_error(hass, store, site_id, config.get("compressor_groups", []))
+    if group_error:
+        connection.send_error(msg["id"], "cross_site_group", group_error)
+        return
+    try:
+        site = await store.async_save_site(site_id, config, make_default=msg["make_default"])
+    except SiteValidationError as err:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
+        return
+    coordinator = _get_coordinator(hass)
+    if coordinator:
+        await coordinator.async_site_added(site_id)
+        await coordinator.async_request_refresh()
+    connection.send_result(msg["id"], {"site": site, "default_site_id": store.get_default_site_id()})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): "roommind/sites/delete", vol.Required("site_id"): _SITE_ID})
+@websocket_api.async_response
+async def websocket_delete_site(
+    hass: HomeAssistant,
+    connection: ActiveConnection,
+    msg: dict,
+) -> None:
+    """Delete an unreferenced site without cascading into rooms or devices."""
+    store = hass.data[DOMAIN]["store"]
+    try:
+        await store.async_delete_site(msg["site_id"])
+    except KeyError:
+        connection.send_error(msg["id"], "unknown_site", "Site not found")
+        return
+    except SiteValidationError as err:
+        connection.send_error(msg["id"], "site_in_use", str(err))
+        return
+    connection.send_result(msg["id"], {"success": True})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {vol.Required("type"): "roommind/sites/reorder", vol.Required("site_order"): [_SITE_ID]}
+)
+@websocket_api.async_response
+async def websocket_reorder_sites(
+    hass: HomeAssistant,
+    connection: ActiveConnection,
+    msg: dict,
+) -> None:
+    """Save the administrator's site display order."""
+    store = hass.data[DOMAIN]["store"]
+    try:
+        await store.async_reorder_sites(msg["site_order"])
+    except SiteValidationError as err:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
+        return
+    connection.send_result(msg["id"], {"site_order": msg["site_order"]})
+
+
+# ---------------------------------------------------------------------------
 # Get settings
 # ---------------------------------------------------------------------------
 
@@ -1001,7 +1313,13 @@ async def websocket_get_settings(
 ) -> None:
     """Return global settings."""
     store = hass.data[DOMAIN]["store"]
-    connection.send_result(msg["id"], {"settings": store.get_settings()})
+    settings = store.get_settings()
+    # Site configuration has a separate admin-only API. Keeping it out of the
+    # legacy settings response preserves both least privilege and its contract.
+    settings.pop("sites", None)
+    settings.pop("site_order", None)
+    settings.pop("default_site_id", None)
+    connection.send_result(msg["id"], {"settings": settings})
 
 
 # ---------------------------------------------------------------------------
@@ -1200,12 +1518,19 @@ async def websocket_save_settings(
                 "A master entity cannot be assigned to multiple groups",
             )
             return
+        group_error = _site_group_error(hass, store, store.get_default_site_id(), groups)
+        if group_error:
+            connection.send_error(msg["id"], "cross_site_group", group_error)
+            return
         changes["compressor_groups"] = [
             {k: v for k, v in g.items() if k not in MASTER_OPTION_DEFAULTS or v != MASTER_OPTION_DEFAULTS[k]}
             for g in groups
         ]
 
     settings = await store.async_save_settings(changes)
+    settings.pop("sites", None)
+    settings.pop("site_order", None)
+    settings.pop("default_site_id", None)
     connection.send_result(msg["id"], {"settings": settings})
     coordinator = _get_coordinator(hass)
     if "climate_control_active" in changes and coordinator:
@@ -1435,6 +1760,10 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_delete_room)
     websocket_api.async_register_command(hass, websocket_override_set)
     websocket_api.async_register_command(hass, websocket_override_clear)
+    websocket_api.async_register_command(hass, websocket_list_sites)
+    websocket_api.async_register_command(hass, websocket_save_site)
+    websocket_api.async_register_command(hass, websocket_delete_site)
+    websocket_api.async_register_command(hass, websocket_reorder_sites)
     websocket_api.async_register_command(hass, websocket_get_settings)
     websocket_api.async_register_command(hass, websocket_save_settings)
     websocket_api.async_register_command(hass, websocket_get_analytics)

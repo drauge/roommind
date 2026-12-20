@@ -6,6 +6,7 @@ import type { TranslationKey } from "../../utils/localize";
  */
 export type SettingsCategoryId =
   | "orphans"
+  | "sites"
   | "general"
   | "vacation"
   | "presence"
@@ -48,6 +49,12 @@ export const SETTINGS_GROUPS: SettingsGroup[] = [
   {
     label: "settings.group.operation",
     categories: [
+      {
+        id: "sites",
+        icon: "mdi:home-group",
+        title: "sites.title",
+        intro: "sites.intro",
+      },
       {
         id: "general",
         icon: "mdi:power",

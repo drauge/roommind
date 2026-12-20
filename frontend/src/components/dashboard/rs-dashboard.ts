@@ -40,6 +40,7 @@ export class RsDashboard extends LitElement {
   @property({ type: String }) public controlMode: "mpc" | "bangbang" = "mpc";
   @property({ type: Boolean }) public climateControlActive = true;
   @property({ attribute: false }) public summary!: HouseSummary;
+  @property({ attribute: false }) public siteNames: Record<string, string> = {};
 
   static styles = [tokens, dashboardStyles];
 
@@ -61,35 +62,48 @@ export class RsDashboard extends LitElement {
           <ha-button @click=${this._requestEdit}>${localize("panel.edit_rooms", l)}</ha-button>
         </div>`;
     }
-    const groups = floorGroups(visible, this.hass, this.groupByFloor, this.floorOrder);
+    const siteIds = [...new Set(visible.map((info) => info.config?.site_id ?? "default"))];
+    const multiSite = Object.keys(this.siteNames).length > 1 || siteIds.length > 1;
     return html`
       ${this._renderPills(visible)}
-      ${groups.map(
-        (g) => html`
-          ${
-            g.name
-              ? html`<h2 class="floor">${g.name} <span class="count">${g.items.length}</span></h2>`
-              : nothing
-          }
-          <div class="grid">
-            ${repeat(
-              g.items,
-              (i) => i.area.area_id,
-              (i) =>
-                html`<rs-room-card
-                  .hass=${this.hass}
-                  .area=${i.area}
-                  .config=${i.config}
-                  .climateEntityCount=${i.climateEntityCount}
-                  .tempSensorCount=${i.tempSensorCount}
-                  .controlMode=${this.controlMode}
-                  .climateControlActive=${this.climateControlActive}
-                ></rs-room-card>`,
-            )}
-          </div>
+      ${siteIds.map(
+        (siteId) => html`
+          ${multiSite ? html`<h2 class="floor">${this.siteNames[siteId] ?? siteId}</h2>` : nothing}
+          ${this._renderRoomGroups(
+            visible.filter((info) => (info.config?.site_id ?? "default") === siteId),
+          )}
         `,
       )}
     `;
+  }
+
+  private _renderRoomGroups(visible: AreaInfo[]) {
+    const groups = floorGroups(visible, this.hass, this.groupByFloor, this.floorOrder);
+    return html`${groups.map(
+      (g) => html`
+        ${
+          g.name
+            ? html`<h2 class="floor">${g.name} <span class="count">${g.items.length}</span></h2>`
+            : nothing
+        }
+        <div class="grid">
+          ${repeat(
+            g.items,
+            (i) => i.area.area_id,
+            (i) =>
+              html`<rs-room-card
+                .hass=${this.hass}
+                .area=${i.area}
+                .config=${i.config}
+                .climateEntityCount=${i.climateEntityCount}
+                .tempSensorCount=${i.tempSensorCount}
+                .controlMode=${this.controlMode}
+                .climateControlActive=${this.climateControlActive}
+              ></rs-room-card>`,
+          )}
+        </div>
+      `,
+    )}`;
   }
 
   private _renderPills(visible: AreaInfo[]) {

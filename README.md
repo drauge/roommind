@@ -304,3 +304,5 @@ No cloud services, no account: everything runs locally.
 If RoomMind keeps your home comfortable, you can support its development:
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/Y8Y31VP2VK)
+
+RoomMind supports multiple independent homes in one integration. See [Multiple homes](docs/multi-site.md) for configuration, migration, isolation, and rollback details.

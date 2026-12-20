@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
@@ -129,7 +129,6 @@ from .managers.humidity_manager import (
     humidity_regulated,
 )
 from .managers.mold_manager import MoldManager, room_mold_settings
-from .managers.price_manager import PriceManager
 from .managers.recent_temps import RECENT_WINDOW_S, RecentTemps
 from .managers.residual_heat_tracker import (
     AcReboundTracker,
@@ -138,10 +137,11 @@ from .managers.residual_heat_tracker import (
     ResidualHeatTracker,
 )
 from .managers.room_fan_manager import RoomFanTracker, room_fan_claims
+from .managers.site_manager import SiteManager
 from .managers.solar_sensor_manager import RoomSolar, SolarSensorManager
 from .managers.valve_manager import ValveManager
-from .managers.weather_manager import WeatherManager
 from .managers.window_manager import WindowManager
+from .sites import SiteRuntime, default_site
 from .utils.area_utils import REST_SWITCHED_OFF, rooms_with_area
 from .utils.device_utils import (
     build_rooms_devices_map,
@@ -381,6 +381,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self.outdoor_humidity: float | None = None
         self._outdoor_unavailable_cycles: int = 0
         self._outdoor_warning_sent: bool = False
+        self._outdoor_unavailable_by_site: dict[str, int] = {}
+        self._outdoor_warning_sites: set[str] = set()
         self._window_manager = WindowManager()
         self._previous_modes: dict[str, str] = {}
         self._model_manager: RoomModelManager = RoomModelManager()
@@ -391,14 +393,18 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._history_rotate_count: int = 0
         self._pending_predictions: dict[str, float] = {}
         self._prediction_forecasts: dict[str, list[dict]] = {}
-        self._weather_manager = WeatherManager(hass)
         self._current_q_solar: float = 0.0
+        self._site_manager = SiteManager(hass)
+        self._site_runtimes: dict[str, SiteRuntime] = {}
+        self._site_room_ids: dict[str, list[str]] = {}
+        self._active_site_id = "default"
+        self._weather_manager = self._site_manager.weather_manager("default")
         # Valve protection (anti-seize)
         self._valve_manager = ValveManager(hass)
         # Mold risk tracking
         self._mold_manager = MoldManager(hass)
         self._batteries = BatteryManager(hass)
-        self._price_manager = PriceManager(hass)
+        self._price_manager = self._site_manager.price_manager("default")
         # Residual heat tracking (heating → idle transition)
         self._residual_tracker = ResidualHeatTracker()
         self._afterglow_reading = AfterglowReading()
@@ -424,6 +430,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._cover_orchestrator = CoverOrchestrator(hass, self._cover_manager, self._model_manager)
         # Compressor group management (min-run / min-off protection)
         self._compressor_manager = CompressorGroupManager()
+        self._compressor_managers: dict[str, CompressorGroupManager] = {"default": self._compressor_manager}
         # Refresh when a master's start delay or run-on ends (group id -> cancel)
         self._master_delay_timers: dict[str, Callable[[], None]] = {}
         # Groups whose master refused a setpoint, warned about once
@@ -469,7 +476,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         # Rooms whose devices the next cycle switches off (room climate entity set to off)
         self._rooms_to_switch_off: set[str] = set()
         # Rooms deleted in the panel: devices and last targets, switched off by the next cycle
-        self._deleted_rooms_to_switch_off: dict[str, tuple[list[dict], TargetTemps]] = {}
+        self._deleted_rooms_to_switch_off: dict[str, tuple[list[dict], TargetTemps, str]] = {}
         # Rooms off through their climate entity: their valves go back without the room target (#413)
         self._rooms_switched_off: set[str] = set()
         # Zone of no room woken for a group's master (#135), per group; switched off with the master
@@ -481,6 +488,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._binary_sensor_entity_areas: set[str] = set()
         self._air_quality_entity_areas: set[str] = set()
         self._climate_entity_areas: set[str] = set()
+        self._site_switch_ids: set[str] = set()
         # Air quality per room (CO2/VOC with hysteresis) and the ventilation RoomMind runs for it (#267)
         self._air_quality = AirQualityTracker()
         self._ventilation = VentilationController(hass)
@@ -525,27 +533,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         stored_rooms = store.get_rooms()
         rooms = rooms_with_area(self.hass, stored_rooms)
 
-        # Read outdoor sensors from global settings
         settings = store.get_settings()
-        outdoor_sensor_id = settings.get("outdoor_temp_sensor")
-        raw_outdoor = read_sensor_value(self.hass, outdoor_sensor_id, "global", "outdoor temperature")
-        self.outdoor_temp = (
-            ha_temp_to_celsius(self.hass, raw_outdoor, entity_id=outdoor_sensor_id) if raw_outdoor is not None else None
-        )
-        self.outdoor_humidity = read_sensor_value(
-            self.hass, settings.get("outdoor_humidity_sensor"), "global", "outdoor humidity"
-        )
-
-        # Effective outdoor temperature: sensor → weather entity → none.
-        # The EKF must not train with a degenerate fallback (e.g. room temp);
-        # see _async_process_room where this gates EKF updates.
-        self.outdoor_temp_effective, self.outdoor_temp_source = self._resolve_outdoor_temp(settings)
-        self._update_outdoor_unavailable_notification(settings)
-
-        # Load compressor groups from settings (every cycle, cheap)
-        self._compressor_manager.load_groups(settings.get("compressor_groups", []))
-        self._uniform_claims.clear()
-        self._seed_uniform_modes()
 
         # Load thermal model and valve actuation data from store (once)
         if not self._model_loaded:
@@ -575,50 +563,68 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             self._history_store = HistoryStore(self.hass.config.path(".storage/roommind_history"))
 
         room_states: dict[str, dict] = {}
-
-        # Read weather forecast and electricity price once for all rooms
-        outdoor_forecast = await self._weather_manager.async_read_forecast(settings)
-        await self._price_manager.async_update(settings, self._async_load_price_history)
-
-        # Update cover orchestrator with cloud forecast for solar trajectory prediction
-        self._cover_orchestrator.set_cloud_series(WeatherManager.extract_cloud_series(outdoor_forecast))
-
-        # Compute solar irradiance once per cycle
-        cloud_coverage = None
-        weather_entity = settings.get("weather_entity")
-        if weather_entity:
-            ws = self.hass.states.get(weather_entity)
-            if ws:
-                cloud_coverage = ws.attributes.get("cloud_coverage")
-        self._current_q_solar = compute_q_solar_norm(
-            self.hass.config.latitude,
-            self.hass.config.longitude,
-            time.time(),
-            cloud_coverage,
+        raw_sites = store.get_sites()
+        sites = (
+            {str(site_id): dict(site) for site_id, site in raw_sites.items() if isinstance(site, Mapping)}
+            if isinstance(raw_sites, Mapping)
+            else {}
         )
+        if not sites:
+            compatibility_site = default_site(self.hass, settings)
+            sites = {compatibility_site["site_id"]: compatibility_site}
+        self._site_manager.solar_calculator = compute_q_solar_norm
+        rooms_by_site: dict[str, dict[str, dict]] = {site_id: {} for site_id in sites}
+        self._site_room_ids = {site_id: [] for site_id in sites}
+        for area_id, room in stored_rooms.items():
+            self._site_room_ids.setdefault(self._room_site_id(room), []).append(area_id)
+        for area_id, room in rooms.items():
+            rooms_by_site.setdefault(self._room_site_id(room), {})[area_id] = room
+        self._site_runtimes = dict(
+            await self._site_manager.async_build_runtimes(
+                settings,
+                sites,
+                self._async_load_site_price_history,
+            )
+        )
+        default_runtime = self._site_runtimes.get(self._default_site_id())
 
         await self._async_switch_resting_rooms_off(stored_rooms, rooms, settings)
         await self._async_switch_deleted_rooms_off(settings)
-        for area_id, room in rooms.items():
-            # Live, not this cycle's snapshot: an area or room deleted while the cycle awaited another room
-            if not rooms_with_area(self.hass, {area_id: room}) or store.get_room(area_id) is None:
-                continue
-            try:
-                room_state = await self._async_process_room(room, settings, outdoor_forecast)
-            except Exception:  # noqa: BLE001
-                _LOGGER.exception("Room '%s': processing failed, skipping", area_id)
-                continue
-            if not self._room_still_runs(area_id):
-                continue
-            room_states[area_id] = room_state
+        for site_id, runtime in self._site_runtimes.items():
+            self._activate_site_runtime(runtime)
+            site_rooms = rooms_by_site.get(site_id, {})
+            self._activate_site_compressor(site_id)
+            self._uniform_claims.clear()
+            self._seed_uniform_modes()
+            site_room_states: dict[str, dict] = {}
+            for area_id, room in site_rooms.items():
+                # Live, not this cycle's snapshot: an area or room deleted while the cycle awaited another room
+                if not rooms_with_area(self.hass, {area_id: room}) or store.get_room(area_id) is None:
+                    continue
+                try:
+                    room_state = await self._async_process_room(
+                        room,
+                        dict(runtime.settings),
+                        [dict(item) for item in runtime.environment.forecast],
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("Room '%s' in site '%s': processing failed, skipping", area_id, site_id)
+                    continue
+                if not self._room_still_runs(area_id):
+                    continue
+                room_state["site_id"] = site_id
+                room_states[area_id] = room_state
+                site_room_states[area_id] = room_state
+            await self._async_control_master_devices(site_room_states, site_rooms, dict(runtime.settings))
 
         await self._async_reconcile_ventilation(settings, room_states)
         await self._async_reconcile_humidity_devices(settings, room_states)
         await self._async_reconcile_room_fans(settings, room_states)
-        await self._async_check_batteries(rooms, settings, room_states)
+        for site_id, runtime in self._site_runtimes.items():
+            site_rooms = rooms_by_site.get(site_id, {})
+            site_states = {area_id: room_states[area_id] for area_id in site_rooms if area_id in room_states}
+            await self._async_check_batteries(site_rooms, dict(runtime.settings), site_states)
 
-        # Control master devices based on aggregate room demand
-        await self._async_control_master_devices(room_states, rooms, settings)
         # Against the live config, not this cycle's snapshot: a save during the cycle released
         # a valve the snapshot may just have pinned again
         try:
@@ -635,13 +641,19 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         self._history_write_count += 1
         if self._history_write_count >= HISTORY_WRITE_CYCLES and self._history_store:
             self._history_write_count = 0
-            # From the forecast slot where there is one: an Octopus event entity's state is a time
-            price_now = self._price_manager.signal.price_at(time.time()) if self._price_manager.signal else None
-            flow_temp = self._read_flow_temp(settings)
             for area_id, rs in room_states.items():
                 if area_id in learning_disabled:
                     continue
                 room_config = rooms.get(area_id, {})
+                site_id = self._room_site_id(room_config)
+                history_runtime = self._site_runtimes.get(site_id)
+                if history_runtime is None:
+                    continue
+                environment = history_runtime.environment
+                price_manager = self._site_manager.price_manager(site_id)
+                # From the forecast slot where there is one: an Octopus event entity's state is a time
+                price_now = price_manager.signal.price_at(time.time()) if price_manager.signal else None
+                flow_temp = self._read_flow_temp(dict(history_runtime.settings))
                 current_temp = rs.get("current_temp")
                 mode = rs.get("mode", MODE_IDLE)
                 target_temp = rs.get("target_temp")
@@ -655,13 +667,13 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                         area_id,
                         {
                             "room_temp": rs.get("current_temp_raw", current_temp),
-                            "outdoor_temp": self.outdoor_temp_effective,
+                            "outdoor_temp": environment.outdoor_temp,
                             "target_temp": target_temp,
                             "mode": mode,
                             "predicted_temp": predicted,
                             "window_open": rs.get("window_open", False),
                             "heating_power": rs.get("heating_power", 0),
-                            "solar_irradiance": round(self._current_q_solar, 3),
+                            "solar_irradiance": round(environment.solar_irradiance, 3),
                             "blind_position": rs.get("blind_position"),
                             "cover_reason": rs.get("cover_reason", ""),
                             "device_setpoint": rs.get("device_setpoint"),
@@ -685,7 +697,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 # Compute prediction for the *next* write cycle (~3 min ahead)
                 if (
                     current_temp is not None
-                    and self.outdoor_temp_effective is not None
+                    and environment.outdoor_temp is not None
                     and not room_config.get("is_outdoor", False)
                 ):
                     try:
@@ -694,7 +706,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                             raw_pred = self._model_manager.predict_window_open(
                                 area_id,
                                 current_temp,
-                                self.outdoor_temp_effective,
+                                environment.outdoor_temp,
                                 3.0,
                             )
                         else:
@@ -707,11 +719,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                             )
                             raw_pred = model.predict(
                                 current_temp,
-                                self.outdoor_temp_effective,
+                                environment.outdoor_temp,
                                 Q,
                                 3.0,
                                 q_solar=(
-                                    self._current_q_solar * rs.get("shading_factor", 1.0)
+                                    environment.solar_irradiance * rs.get("shading_factor", 1.0)
                                     if rs.get("solar_input") is None
                                     else rs["solar_input"]
                                 ),
@@ -805,6 +817,27 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             self._solar_sensors.dirty = False
             self._solar_sensors.learned = False
 
+        # Public compatibility fields and legacy entities continue to describe
+        # the default site after a multi-site cycle.
+        if default_runtime is not None:
+            environment = default_runtime.environment
+            self._active_site_id = default_runtime.config.site_id
+            self.outdoor_temp = environment.outdoor_temp if environment.outdoor_temp_source == "sensor" else None
+            self.outdoor_temp_effective = environment.outdoor_temp
+            self.outdoor_temp_source = environment.outdoor_temp_source
+            self.outdoor_humidity = environment.outdoor_humidity
+            self._current_q_solar = environment.solar_irradiance
+            self._price_manager = self._site_manager.price_manager(default_runtime.config.site_id)
+            self._weather_manager = self._site_manager.weather_manager(default_runtime.config.site_id)
+            self._solar_sensors.set_coordinates(default_runtime.config.latitude, default_runtime.config.longitude)
+            self._cover_orchestrator.set_coordinates(default_runtime.config.latitude, default_runtime.config.longitude)
+            self._cover_orchestrator.set_cloud_series(
+                list(environment.cloud_series) if environment.cloud_series is not None else None
+            )
+            self._compressor_manager = self._compressor_managers.setdefault(
+                default_runtime.config.site_id, CompressorGroupManager()
+            )
+
         self.rooms = room_states
         return {"rooms": room_states}
 
@@ -884,7 +917,55 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
         return None, "none"
 
-    def _update_outdoor_unavailable_notification(self, settings: dict) -> None:
+    def _activate_site_runtime(self, runtime: SiteRuntime) -> None:
+        """Expose one immutable site snapshot to the existing room pipeline."""
+        self._active_site_id = runtime.config.site_id
+        environment = runtime.environment
+        self.outdoor_temp = environment.outdoor_temp if environment.outdoor_temp_source == "sensor" else None
+        self.outdoor_temp_effective = environment.outdoor_temp
+        self.outdoor_temp_source = environment.outdoor_temp_source
+        self.outdoor_humidity = environment.outdoor_humidity
+        self._current_q_solar = environment.solar_irradiance
+        self._solar_sensors.set_coordinates(runtime.config.latitude, runtime.config.longitude)
+        self._cover_orchestrator.set_coordinates(runtime.config.latitude, runtime.config.longitude)
+        self._price_manager = self._site_manager.price_manager(runtime.config.site_id)
+        self._cover_orchestrator.set_cloud_series(
+            list(environment.cloud_series) if environment.cloud_series is not None else None
+        )
+        self._update_outdoor_unavailable_notification(
+            dict(runtime.settings), runtime.config.site_id, runtime.config.name
+        )
+
+    def _room_site_control_enabled(self, room: dict) -> bool:
+        """Whether both integration and owning-site control are enabled."""
+        store = self.hass.data[DOMAIN]["store"]
+        site_id = self._room_site_id(room)
+        runtime = self._site_runtimes.get(site_id)
+        if runtime is not None:
+            return bool(runtime.settings.get("climate_control_active", True))
+        site = store.get_site(site_id) or {}
+        return bool(
+            store.get_settings().get("climate_control_active", True) and site.get("climate_control_active", True)
+        )
+
+    def _activate_site_compressor(self, site_id: str) -> CompressorGroupManager:
+        """Select and refresh the persistent compressor state for one site."""
+        if site_id == "default" and self._compressor_manager is not self._compressor_managers.get(site_id):
+            self._compressor_managers[site_id] = self._compressor_manager
+        manager = self._compressor_managers.setdefault(site_id, CompressorGroupManager())
+        runtime = self._site_runtimes.get(site_id)
+        if runtime is not None:
+            groups = runtime.settings.get("compressor_groups", [])
+        else:
+            site = self.hass.data[DOMAIN]["store"].get_site(site_id) or {}
+            groups = site.get("compressor_groups", [])
+        manager.load_groups(groups)
+        self._compressor_manager = manager
+        return manager
+
+    def _update_outdoor_unavailable_notification(
+        self, settings: dict, site_id: str = "default", site_name: str = "Home"
+    ) -> None:
         """Track consecutive cycles without a valid outdoor temperature.
 
         After OUTDOOR_UNAVAILABLE_NOTIFY_CYCLES (default 60 ≈ 30 min) raise a
@@ -893,27 +974,42 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         returns. Suppressed entirely when the user disables it via the
         ``outdoor_unavailable_notify`` global setting.
         """
+        notification_id = (
+            OUTDOOR_UNAVAILABLE_NOTIFICATION_ID
+            if site_id == "default"
+            else f"{OUTDOOR_UNAVAILABLE_NOTIFICATION_ID}_{site_id}"
+        )
+        cycles = self._outdoor_unavailable_by_site.get(site_id, 0)
         if self.outdoor_temp_effective is not None:
-            self._outdoor_unavailable_cycles = 0
-            if self._outdoor_warning_sent:
+            self._outdoor_unavailable_by_site[site_id] = 0
+            if site_id in self._outdoor_warning_sites:
+                self._outdoor_warning_sites.discard(site_id)
+                async_dismiss_notification(self.hass, notification_id)
+            if site_id == "default":
+                self._outdoor_unavailable_cycles = 0
                 self._outdoor_warning_sent = False
-                async_dismiss_notification(self.hass, OUTDOOR_UNAVAILABLE_NOTIFICATION_ID)
             return
 
-        self._outdoor_unavailable_cycles += 1
-
-        if self._outdoor_warning_sent:
-            return
-        if self._outdoor_unavailable_cycles < OUTDOOR_UNAVAILABLE_NOTIFY_CYCLES:
-            return
         if not settings.get("outdoor_unavailable_notify", True):
+            if site_id in self._outdoor_warning_sites:
+                self._outdoor_warning_sites.discard(site_id)
+                async_dismiss_notification(self.hass, notification_id)
             return
 
+        cycles += 1
+        self._outdoor_unavailable_by_site[site_id] = cycles
+        if site_id == "default":
+            self._outdoor_unavailable_cycles = cycles
+
+        if site_id in self._outdoor_warning_sites:
+            return
+        if cycles < OUTDOOR_UNAVAILABLE_NOTIFY_CYCLES:
+            return
         sensor_id = settings.get("outdoor_temp_sensor") or "(not configured)"
         weather_eid = settings.get("weather_entity") or "(not configured)"
         message = (
-            "RoomMind gets no outdoor temperature, so learning is paused in every "
-            "room until one arrives again.\n\n"
+            f"RoomMind gets no outdoor temperature for **{site_name}**, so learning is paused "
+            "only in that site's rooms until one arrives again.\n\n"
             f"• Outdoor sensor: `{sensor_id}`\n"
             f"• Weather entity: `{weather_eid}`\n\n"
             "Check that the sensor reports values, or set a weather forecast in "
@@ -921,15 +1017,17 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         )
         _LOGGER.warning(
             "Outdoor temperature unavailable for %d cycles — EKF learning paused",
-            self._outdoor_unavailable_cycles,
+            cycles,
         )
         async_create_notification(
             self.hass,
             message,
             title="RoomMind: no outdoor temperature",
-            notification_id=OUTDOOR_UNAVAILABLE_NOTIFICATION_ID,
+            notification_id=notification_id,
         )
-        self._outdoor_warning_sent = True
+        self._outdoor_warning_sites.add(site_id)
+        if site_id == "default":
+            self._outdoor_warning_sent = True
 
     async def _evaluate_mold_risk(
         self,
@@ -946,7 +1044,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         """
         mold = await self._mold_manager.evaluate(
             area_id,
-            _get_area_name(self.hass, area_id),
+            self._site_area_name(area_id, settings),
             current_temp,
             current_humidity,
             self.outdoor_temp_effective,
@@ -1007,7 +1105,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         if not is_override_active(room) or room.get("ignore_presence", False):
             self._override_away_since.pop(area_id, None)
             return room
-        state = presence_state(self.hass, room, settings)
+        state = self._presence_state(room, settings)
         if state != PRESENCE_AWAY:
             self._override_away_since.pop(area_id, None)
             if state == PRESENCE_HOME and not room.get("override_home_seen", False):
@@ -1437,6 +1535,10 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             # unavailable/unknown/off → skip (conservative: no occupancy heat)
 
         # Determine and apply mode with MPC controller
+        active_runtime = self._site_runtimes.get(self._active_site_id)
+        active_cloud_series = active_runtime.environment.cloud_series if active_runtime is not None else None
+        active_latitude = active_runtime.config.latitude if active_runtime is not None else self.hass.config.latitude
+        active_longitude = active_runtime.config.longitude if active_runtime is not None else self.hass.config.longitude
         controller = MPCController(
             self.hass,
             room,
@@ -1450,12 +1552,12 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             has_external_sensor=has_external_sensor,
             target_resolver=target_resolver,
             schedule_target_resolver=schedule_target_resolver,
-            preheat_lead=make_preheat_lead_resolver(schedule_blocks, room),
+            preheat_lead=make_preheat_lead_resolver(schedule_blocks, room, settings.get("time_zone")),
             q_solar=self._current_q_solar if room_solar is None else room_solar.q_now,
             room_solar=room_solar,
-            latitude=self.hass.config.latitude,
-            longitude=self.hass.config.longitude,
-            cloud_series=WeatherManager.extract_cloud_series(outdoor_forecast),
+            latitude=active_latitude,
+            longitude=active_longitude,
+            cloud_series=list(active_cloud_series) if active_cloud_series is not None else None,
             q_residual=q_residual,
             heating_system_type=system_type,
             residual_scale=residual_scale,
@@ -1956,6 +2058,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             has_override=manual_target,
             window_open=raw_open,
             room_solar=room_solar,
+            time_zone=settings.get("time_zone"),
+            schedule_blocks_cache=self._schedule_blocks_cache,
         )
 
         # Track valve actuation during normal heating (skip excluded entities)
@@ -2920,9 +3024,14 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
     def _is_presence_away(self, room: dict, settings: dict) -> bool:
         """Return True if presence detection says all relevant persons are away."""
-        from .utils.presence_utils import is_presence_away
+        return self._presence_state(room, settings) == PRESENCE_AWAY
 
-        return is_presence_away(self.hass, room, settings)  # all tracked persons are away
+    def _presence_state(self, room: dict, settings: dict) -> str:
+        """Resolve semantic site presence, narrowed by room persons when configured."""
+        runtime = self._site_runtimes.get(self._active_site_id)
+        if runtime is not None and not room.get("presence_persons"):
+            return runtime.presence_state
+        return presence_state(self.hass, room, settings)
 
     def _get_active_schedule_index(self, room: dict) -> int:
         """Return the index of the active schedule in room['schedules'].
@@ -2961,6 +3070,49 @@ class RoomMindCoordinator(DataUpdateCoordinator):
     def price_status(self) -> dict | None:
         return self._price_manager.status()
 
+    def site_statuses(self) -> dict[str, dict]:
+        """Return non-sensitive live status for the administrator site list."""
+        return {
+            site_id: {
+                "environment_available": runtime.environment.available,
+                "outdoor_temp_source": runtime.environment.outdoor_temp_source,
+                "presence_state": runtime.presence_state,
+                "price_status": self._site_manager.price_manager(site_id).status(),
+            }
+            for site_id, runtime in self._site_runtimes.items()
+        }
+
+    def site_runtime_for_room(self, room: dict) -> SiteRuntime | None:
+        """Return the latest immutable runtime for a room."""
+        return self._site_runtimes.get(self._room_site_id(room))
+
+    def _default_site_id(self) -> str:
+        """Return a real default site ID even for legacy/mock stores."""
+        store = self.hass.data[DOMAIN]["store"]
+        candidate = store.get_default_site_id()
+        if isinstance(candidate, str):
+            return candidate
+        settings = store.get_settings()
+        configured = settings.get("default_site_id") if isinstance(settings, Mapping) else None
+        if isinstance(configured, str):
+            return configured
+        if self._site_runtimes:
+            return next(iter(self._site_runtimes))
+        return "default"
+
+    def _room_site_id(self, room: Mapping[str, Any]) -> str:
+        """Resolve a room site without trusting dynamically mocked store methods."""
+        store = self.hass.data[DOMAIN]["store"]
+        candidate = store.get_room_site_id(room)
+        if isinstance(candidate, str):
+            return candidate
+        configured = room.get("site_id")
+        return configured if isinstance(configured, str) and configured else self._default_site_id()
+
+    def site_price_signal(self, site_id: str) -> PriceSignal | None:
+        """Return one site's latest price signal."""
+        return self._site_manager.price_manager(site_id).signal
+
     def _price_level_for(self, room: dict) -> str | None:
         """Price level the heat source orchestration may follow (opt-in per room)."""
         signal = self._price_manager.signal
@@ -2970,10 +3122,15 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
     async def _async_load_price_history(self) -> list[tuple[float, float]]:
         """Prices recorded with the history, so ranking without a forecast survives a restart."""
+        store = self.hass.data.get(DOMAIN, {}).get("store")
+        site_id = self._default_site_id() if store else "default"
+        return await self._async_load_site_price_history(site_id)
+
+    async def _async_load_site_price_history(self, site_id: str) -> list[tuple[float, float]]:
+        """Load recorded prices only from rooms owned by one site."""
         if self._history_store is None:
             return []
-        store = self.hass.data.get(DOMAIN, {}).get("store")
-        area_ids = list(store.get_rooms()) if store else []
+        area_ids = self._site_room_ids.get(site_id, [])
         for area_id in area_ids:
             rows = await self.hass.async_add_executor_job(self._history_store.read_detail, area_id)
             rows += await self.hass.async_add_executor_job(self._history_store.read_history, area_id)
@@ -3057,13 +3214,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                     eco_cool = room.get("eco_cool", DEFAULT_ECO_COOL)
                     return TargetTemps(heat=t, cool=max(t, eco_cool)), TARGET_REASON_VACATION
             else:
-                self.hass.async_create_task(
-                    self.hass.data[DOMAIN]["store"].async_save_settings(
-                        {
-                            "vacation_until": None,
-                        }
-                    )
-                )
+                self.hass.async_create_task(self._async_clear_site_vacation(self._active_site_id))
 
         # 2.5 Presence-based eco or off (skip if room ignores presence)
         if not room.get("ignore_presence", False) and self._is_presence_away(room, settings):
@@ -3095,6 +3246,13 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             # Only an empty room that actually lowered the schedule is worth naming
             return capped, TARGET_REASON_VACANT if capped != targets else ""
         return targets, ""
+
+    async def _async_clear_site_vacation(self, site_id: str) -> None:
+        """Clear only the expired vacation state belonging to one site."""
+        store = self.hass.data[DOMAIN]["store"]
+        site = store.get_site(site_id)
+        if site is not None and site.get("vacation_until") is not None:
+            await store.async_save_site(site_id, {**site, "vacation_until": None})
 
     @staticmethod
     def _cap_vacant(room: dict, targets: TargetTemps) -> TargetTemps:
@@ -3141,8 +3299,27 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         if not schedule_entity_id:
             return TargetTemps(heat=comfort_heat, cool=comfort_cool)
 
+        site_zone = settings.get("time_zone")
+        configured_zone = getattr(self.hass.config, "time_zone", None)
+        if (
+            schedule_blocks is None
+            and site_zone
+            and isinstance(configured_zone, str)
+            and str(site_zone) != configured_zone
+        ):
+            _LOGGER.warning(
+                "Room '%s': schedule blocks unavailable for site time zone %s; failing safely",
+                room.get("area_id", "unknown"),
+                site_zone,
+            )
+            if settings.get("schedule_off_action", "eco") == "off":
+                return TargetTemps(heat=None, cool=None)
+            return TargetTemps(heat=eco_heat, cool=eco_cool)
+
         state = self.hass.states.get(schedule_entity_id)
-        state_unavailable = state is None or state.state in ("unavailable", "unknown")
+        # With block data, derive active/off in the site's civil time and never
+        # trust the HA-global schedule entity state.
+        state_unavailable = schedule_blocks is not None or state is None or state.state in ("unavailable", "unknown")
 
         if state_unavailable:
             # #308 follow-up: when the schedule entity briefly flickers to
@@ -3151,7 +3328,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             # so comfort_heat remains the last-resort fallback.
             if schedule_blocks is None:
                 return TargetTemps(heat=comfort_heat, cool=comfort_cool)
-            if find_active_block(schedule_blocks, time.time()) is None:
+            if find_active_block(schedule_blocks, time.time(), settings.get("time_zone")) is None:
                 if settings.get("schedule_off_action", "eco") == "off":
                     return TargetTemps(heat=None, cool=None)
                 return TargetTemps(heat=eco_heat, cool=eco_cool)
@@ -3162,7 +3339,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 # Read all temperature fields from block data.
                 # HA does not expose custom data keys (heat_temperature, cool_temperature)
                 # as entity state attributes, so schedule.get_schedule is required.
-                block_data = find_active_block(schedule_blocks, time.time()) or {}
+                block_data = find_active_block(schedule_blocks, time.time(), settings.get("time_zone")) or {}
                 heat_temp = block_data.get("heat_temperature")
                 cool_temp = block_data.get("cool_temperature")
                 block_temp = block_data.get("temperature")
@@ -3273,6 +3450,19 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             self._air_quality_entity_areas.add(area_id)
 
         await self.async_request_refresh()
+
+    async def async_site_added(self, site_id: str) -> None:
+        """Create stable switch entities for a site added after platform setup."""
+        if site_id in self._site_switch_ids or self.async_add_switch_entities is None:
+            return
+        from .switch import RoomMindSiteClimateControlSwitch, RoomMindSiteVacationSwitch
+
+        entities = [
+            RoomMindSiteClimateControlSwitch(self, site_id),
+            RoomMindSiteVacationSwitch(self, site_id),
+        ]
+        self.async_add_switch_entities(entities)
+        self._site_switch_ids.add(site_id)
 
     async def async_turn_room_off(self, area_id: str) -> None:
         """Stop controlling the room and have the next cycle switch its devices off (room climate entity off).
@@ -3508,6 +3698,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                     not entity_id
                     or not (has_air_quality_sensor(room) or humidity_regulated(room))
                     or not room.get("climate_control_enabled", True)
+                    or not self._room_site_control_enabled(room)
                 ):
                     continue
                 rs = room_states.get(area_id) or {}
@@ -3535,7 +3726,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         """
         rooms = rooms_with_area(self.hass, self.hass.data[DOMAIN]["store"].get_rooms())
         controlled = (
-            {a: r for a, r in rooms.items() if r.get("climate_control_enabled", True)}
+            {
+                a: r
+                for a, r in rooms.items()
+                if r.get("climate_control_enabled", True) and self._room_site_control_enabled(r)
+            }
             if settings.get("climate_control_active", True)
             else {}
         )
@@ -3571,7 +3766,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         """
         rooms = rooms_with_area(self.hass, self.hass.data[DOMAIN]["store"].get_rooms())
         controlled = (
-            {a: r for a, r in rooms.items() if r.get("climate_control_enabled", True)}
+            {
+                a: r
+                for a, r in rooms.items()
+                if r.get("climate_control_enabled", True) and self._room_site_control_enabled(r)
+            }
             if settings.get("climate_control_active", True)
             else {}
         )
@@ -3606,7 +3805,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         try:
             issues = await self._batteries.async_update(
                 {area_id: rooms[area_id] for area_id in room_states if area_id in rooms},
-                {area_id: _get_area_name(self.hass, area_id) for area_id in room_states},
+                {area_id: self._site_area_name(area_id, settings) for area_id in room_states},
                 settings,
             )
         except Exception:  # noqa: BLE001
@@ -3614,6 +3813,16 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             issues = {}
         for area_id, rs in room_states.items():
             rs["battery"] = issues.get(area_id, [])
+
+    def _site_area_name(self, area_id: str, settings: dict) -> str:
+        """Return an alert label that disambiguates rooms across multiple sites."""
+        room_name = _get_area_name(self.hass, area_id)
+        store = self.hass.data[DOMAIN]["store"]
+        raw_sites = store.get_sites()
+        site_count = len(raw_sites) if isinstance(raw_sites, Mapping) else len(self._site_runtimes)
+        if site_count <= 1:
+            return room_name
+        return f"{settings.get('name', self._active_site_id)} · {room_name}"
 
     async def _async_record_recent_temps(self, room_states: dict[str, dict]) -> None:
         """Feed the short series the dashboard cards draw; seeded from the history once per room."""
@@ -3685,12 +3894,17 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 continue
             if room.get(REST_SWITCHED_OFF):
                 continue
-            if not (settings.get("climate_control_active", True) and room.get("climate_control_enabled", True)):
+            if not (
+                settings.get("climate_control_active", True)
+                and self._room_site_control_enabled(room)
+                and room.get("climate_control_enabled", True)
+            ):
                 continue
             driven = {eid for other in running.values() for eid in get_all_entity_ids(other.get("devices", []))}
             devices = [d for d in room.get("devices", []) if d.get("entity_id") not in driven]
             live = (self.rooms or {}).get(area_id, {})
             targets = TargetTemps(heat=live.get("heat_target"), cool=live.get("cool_target"))
+            self._activate_site_compressor(self.hass.data[DOMAIN]["store"].get_room_site_id(room))
             await self._async_switch_devices_off(area_id, devices, targets)
             await self._async_release_valves(area_id, devices, hand_back=False, once=True)
             await self._async_mark_rest_switched_off(area_id, True)
@@ -3702,11 +3916,17 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         outdoor area), then nothing is sent. Not now: a cycle running at the same time could
         still send the room's last command after it.
         """
-        if room.get(REST_SWITCHED_OFF) or room.get("is_outdoor") or not room.get("climate_control_enabled", True):
+        if (
+            room.get(REST_SWITCHED_OFF)
+            or room.get("is_outdoor")
+            or not room.get("climate_control_enabled", True)
+            or not self._room_site_control_enabled(room)
+        ):
             return False
         live = (self.rooms or {}).get(area_id, {})
         targets = TargetTemps(heat=live.get("heat_target"), cool=live.get("cool_target"))
-        self._deleted_rooms_to_switch_off[area_id] = (room.get("devices", []), targets)
+        site_id = self.hass.data[DOMAIN]["store"].get_room_site_id(room)
+        self._deleted_rooms_to_switch_off[area_id] = (room.get("devices", []), targets, site_id)
         return True
 
     async def _async_switch_deleted_rooms_off(self, settings: dict) -> None:
@@ -3724,10 +3944,14 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             return
         running = rooms_with_area(self.hass, self.hass.data[DOMAIN]["store"].get_rooms())
         driven = {eid for other in running.values() for eid in get_all_entity_ids(other.get("devices", []))}
-        for area_id, (devices, targets) in pending.items():
+        for area_id, (devices, targets, site_id) in pending.items():
             if area_id in running:
                 continue
+            runtime = self._site_runtimes.get(site_id)
+            if runtime is not None and not runtime.settings.get("climate_control_active", True):
+                continue
             own = [d for d in devices if d.get("entity_id") not in driven]
+            self._activate_site_compressor(site_id)
             await self._async_switch_devices_off(area_id, own, targets)
             await self._async_release_valves(area_id, own, hand_back=False, once=True)
 
@@ -3810,6 +4034,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
 
         # Global entities (not per-room) that should never be cleaned up
         global_uids = {f"{DOMAIN}_vacation", f"{DOMAIN}_climate_control"}
+        raw_sites = store.get_sites()
+        site_ids = raw_sites if isinstance(raw_sites, Mapping) else self._site_runtimes
+        for site_id in site_ids:
+            global_uids.add(f"{DOMAIN}_site_{site_id}_climate_control")
+            global_uids.add(f"{DOMAIN}_site_{site_id}_vacation")
 
         to_remove: list[str] = []
         for entity_entry in registry.entities.values():
@@ -4070,8 +4299,10 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         return True
 
     def _outdoor_heating_max(self) -> float:
-        """The global outdoor heating limit as stored, for helpers outside the room cycle."""
-        return _heating_max(self.hass.data[DOMAIN]["store"].get_settings())
+        """The active site's outdoor heating limit for shared-system helpers."""
+        runtime = self._site_runtimes.get(self._active_site_id)
+        settings = dict(runtime.settings) if runtime is not None else self.hass.data[DOMAIN]["store"].get_settings()
+        return _heating_max(settings)
 
     @staticmethod
     def _heating_sources(room: dict, room_state: dict, outdoor_heating_max: float) -> str | None:

@@ -19,6 +19,7 @@ from custom_components.roommind.utils.schedule_utils import (
     get_active_schedule_entity,
     make_target_resolver,
     mask_override_band,
+    next_schedule_change_from_blocks,
     override_hold_until,
     override_preset_band,
     override_until_for_room,
@@ -27,6 +28,52 @@ from custom_components.roommind.utils.schedule_utils import (
     resolve_target_at_time,
     set_band_sides,
 )
+
+
+def test_same_schedule_evaluates_independently_in_two_site_zones() -> None:
+    blocks = {
+        "monday": [
+            {"from": "08:00:00", "to": "09:00:00", "data": {"temperature": 21}},
+        ]
+    }
+    ts = datetime(2026, 1, 5, 7, 30, tzinfo=UTC).timestamp()
+    assert find_active_block(blocks, ts, "Europe/Amsterdam") is not None
+    assert find_active_block(blocks, ts, "Europe/Vilnius") is None
+
+
+def test_next_site_schedule_change_is_dst_deterministic() -> None:
+    blocks = {
+        "sunday": [
+            {"from": "02:30:00", "to": "03:30:00", "data": {}},
+        ]
+    }
+    before_fall_back = datetime(2026, 10, 25, 0, 0, tzinfo=UTC).timestamp()
+    first = next_schedule_change_from_blocks(blocks, before_fall_back, "Europe/Amsterdam")
+    assert first == datetime(2026, 10, 25, 2, 30, tzinfo=ZoneInfo("Europe/Amsterdam"), fold=0).timestamp()
+
+
+def test_nonexistent_spring_boundary_normalizes_after_gap() -> None:
+    blocks = {
+        "sunday": [
+            {"from": "02:30:00", "to": "04:00:00", "data": {"temperature": 21}},
+        ]
+    }
+    before_gap = datetime(2026, 3, 29, 0, 0, tzinfo=UTC).timestamp()
+    boundary = next_schedule_change_from_blocks(blocks, before_gap, "Europe/Amsterdam")
+    assert boundary == datetime(2026, 3, 29, 2, 30, tzinfo=ZoneInfo("Europe/Amsterdam")).timestamp()
+    during_normalized_gap = datetime(2026, 3, 29, 1, 15, tzinfo=UTC).timestamp()
+    assert find_active_block(blocks, during_normalized_gap, "Europe/Amsterdam") is None
+
+
+def test_site_local_overnight_block_remains_active_after_midnight() -> None:
+    blocks = {
+        "monday": [
+            {"from": "22:00:00", "to": "06:00:00", "data": {"temperature": 18}},
+        ]
+    }
+    tuesday_early = datetime(2026, 1, 6, 4, 0, tzinfo=ZoneInfo("Europe/Amsterdam")).timestamp()
+    assert find_active_block(blocks, tuesday_early, "Europe/Amsterdam") == {"temperature": 18}
+
 
 # ---------------------------------------------------------------------------
 # Helpers

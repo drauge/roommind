@@ -5,7 +5,10 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -35,6 +38,7 @@ from ..control.mpc_controller import (
 from ..control.residual_heat import afterglow_rise_k, get_min_run_blocks, residual_tau
 from ..control.solar import compute_q_solar_norm
 from ..control.thermal_model import OCCUPANCY_STATE, SOLAR_STATE, p_gain_observed
+from ..sites import SiteRuntime, default_site, site_settings
 from ..utils.history_store import MODEL_INPUT_FIELDS
 from ..utils.price_utils import PriceSignal
 from .analytics_stats import compute_period_stats, compute_rhythm, rhythm_window
@@ -45,9 +49,16 @@ _LOGGER = logging.getLogger(__name__)
 SOLAR_PEAK_STEP_S = 600
 
 
-def clear_sky_peak_today(latitude: float, longitude: float, now: float) -> float:
+def clear_sky_peak_today(
+    latitude: float, longitude: float, now: float, time_zone: ZoneInfo | str | None = None
+) -> float:
     """Highest clear-sky q_solar (GHI/1000) of the local calendar day containing *now*."""
-    start = dt_util.start_of_local_day(dt_util.utc_from_timestamp(now)).timestamp()
+    if time_zone is None:
+        start = dt_util.start_of_local_day(dt_util.utc_from_timestamp(now)).timestamp()
+    else:
+        zone = ZoneInfo(time_zone) if isinstance(time_zone, str) else time_zone
+        local_now = datetime.fromtimestamp(now, zone)
+        start = datetime.combine(local_now.date(), datetime.min.time(), tzinfo=zone).timestamp()
     return max(
         compute_q_solar_norm(latitude, longitude, start + i * SOLAR_PEAK_STEP_S)
         for i in range(86400 // SOLAR_PEAK_STEP_S)
@@ -59,7 +70,10 @@ def _solar_gain_now(coordinator: Any, area_id: str, q_solar_gain: float) -> floa
     live = coordinator.rooms.get(area_id, {})
     if live.get("solar_input") is not None:
         return float(q_solar_gain * live["solar_input"])
-    return float(q_solar_gain * coordinator._current_q_solar * live.get("shading_factor", 1.0))
+    runtime_candidate = coordinator._site_runtimes.get(live.get("site_id"))
+    runtime = runtime_candidate if isinstance(runtime_candidate, SiteRuntime) else None
+    q_solar = runtime.environment.solar_irradiance if runtime else coordinator._current_q_solar
+    return float(q_solar_gain * q_solar * live.get("shading_factor", 1.0))
 
 
 def _afterglow_figures(room_config: dict, est: Any, q_heat: float, acs_can_heat: bool) -> dict:
@@ -195,7 +209,7 @@ async def _compute_target_forecast(
 
     _hass = hass
     converter = lambda v: ha_temp_to_celsius(_hass, v)  # noqa: E731
-    preheat_lead = make_preheat_lead_resolver(schedule_blocks, room)
+    preheat_lead = make_preheat_lead_resolver(schedule_blocks, room, settings.get("time_zone"))
 
     # Generate forecast points
     now = time.time()
@@ -225,6 +239,7 @@ async def _compute_target_forecast(
             away_cool=room.get("away_cool"),
             override_off=is_override_off(room),
             shift_at_home=at_home_price_shift(ts, room, settings, price_signal),
+            time_zone=settings.get("time_zone"),
         )
         targets, (shift_heat, shift_cool) = price_shifted(
             targets, ts, room, settings, price_signal, presence_away=presence_away, room_vacant=room_vacant
@@ -278,7 +293,7 @@ async def build_analytics_data(
 
     This is the core data assembly extracted from websocket_get_analytics.
     """
-    settings = store.get_settings()
+    global_settings = store.get_settings()
     history_store = getattr(coordinator, "_history_store", None)
 
     # Read history data -- custom timestamps take precedence over range preset
@@ -310,6 +325,15 @@ async def build_analytics_data(
             history = _csv_to_points(await hass.async_add_executor_job(history_store.read_history, area_id, max_age))
 
     room_config = store.get_room(area_id) or {}
+    raw_site_id = store.get_room_site_id(room_config)
+    site_id = raw_site_id if isinstance(raw_site_id, str) else "default"
+    raw_site = store.get_site(site_id)
+    site = dict(raw_site) if isinstance(raw_site, Mapping) else default_site(hass, global_settings)
+    settings = site_settings(global_settings, site)
+    raw_runtime = coordinator.site_runtime_for_room(room_config) if coordinator else None
+    runtime = raw_runtime if isinstance(raw_runtime, SiteRuntime) else None
+    latitude = runtime.config.latitude if runtime else float(site.get("latitude", hass.config.latitude))
+    longitude = runtime.config.longitude if runtime else float(site.get("longitude", hass.config.longitude))
     climate_mode = room_config.get("climate_mode", "auto")
     stats = compute_period_stats(sorted(history + detail, key=lambda p: p["ts"]), climate_mode)
     # The model's error one hour ahead on this range; the line replaces the stored 3-min prediction
@@ -424,7 +448,7 @@ async def build_analytics_data(
                 # Q_solar is the gain at full sun (1000 W/m²); these are what it means now and today
                 "solar_gain_now": round(_solar_gain_now(coordinator, area_id, rc.Q_solar), 3),
                 "solar_gain_today_max": round(
-                    rc.Q_solar * clear_sky_peak_today(hass.config.latitude, hass.config.longitude, time.time()),
+                    rc.Q_solar * clear_sky_peak_today(latitude, longitude, time.time(), settings.get("time_zone")),
                     3,
                 ),
                 **_afterglow_figures(
@@ -455,7 +479,7 @@ async def build_analytics_data(
             mold_prevention_delta=mold_delta,
             schedule_blocks_cache=getattr(coordinator, "_schedule_blocks_cache", None),
             room_vacant=room_vacant,
-            price_signal=coordinator.price_signal if coordinator else None,
+            price_signal=coordinator.site_price_signal(site_id) if coordinator else None,
         )
     except Exception:  # noqa: BLE001
         _LOGGER.debug("Target forecast computation failed for '%s'", area_id)
@@ -482,9 +506,17 @@ async def build_analytics_data(
                     current_t = p["room_temp"]
                     break
             if current_t is not None:
+                environment_forecast = (
+                    [dict(item) for item in runtime.environment.forecast]
+                    if runtime
+                    else list(coordinator._weather_manager._outdoor_forecast)
+                )
+                environment_outdoor_temp = (
+                    runtime.environment.outdoor_temp if runtime else coordinator.outdoor_temp_effective
+                )
                 outdoor_series = build_forecast_outdoor_series(
-                    coordinator._weather_manager._outdoor_forecast,
-                    coordinator.outdoor_temp_effective,
+                    environment_forecast,
+                    environment_outdoor_temp,
                     len(target_forecast),
                 )
                 # Shading factor from current cover positions
@@ -495,9 +527,9 @@ async def build_analytics_data(
 
                     _shading = compute_shading_factor([live["blind_position"]])
                 solar_series = build_forecast_solar_series(
-                    hass.config.latitude,
-                    hass.config.longitude,
-                    coordinator._weather_manager._outdoor_forecast,
+                    latitude,
+                    longitude,
+                    environment_forecast,
                     len(target_forecast),
                     shading_factor=_shading,
                     room_solar=coordinator.room_solar(area_id),
@@ -568,10 +600,7 @@ async def build_analytics_data(
                         mode_elapsed_minutes=sim_mode_elapsed,
                         # AC heating alone in an orchestrated UFH room runs on AC rules
                         run_system=("" if coordinator._heat_source_states.get(area_id) == "secondary" else system_type),
-                        outdoor_known=(
-                            coordinator.outdoor_temp_effective is not None
-                            or bool(coordinator._weather_manager._outdoor_forecast)
-                        ),
+                        outdoor_known=(environment_outdoor_temp is not None or bool(environment_forecast)),
                     ),
                 )
 

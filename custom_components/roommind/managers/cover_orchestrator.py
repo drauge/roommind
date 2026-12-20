@@ -40,7 +40,7 @@ from ..control.solar import (
     surface_irradiance_factor,
 )
 from ..utils.device_utils import get_ac_eids
-from ..utils.schedule_utils import resolve_schedule_index
+from ..utils.schedule_utils import find_active_block, read_schedule_blocks, resolve_schedule_index
 from .cover_manager import _SUPPORT_SET_POSITION, CoverDecision, CoverManager, compute_shading_factor
 
 if TYPE_CHECKING:
@@ -85,6 +85,8 @@ class CoverOrchestrator:
         model_manager: RoomModelManager,
     ) -> None:
         self.hass = hass
+        self._latitude = hass.config.latitude
+        self._longitude = hass.config.longitude
         self._cover_manager = cover_manager
         self._model_manager = model_manager
         self._cloud_series: list[float | None] | None = None
@@ -92,6 +94,11 @@ class CoverOrchestrator:
         self._smoothed_temp: dict[str, tuple[float, float]] = {}
         self._smoothed_excess: dict[str, tuple[float, float]] = {}
         self._running_since: float | None = None  # first cycle that saw HA fully running
+
+    def set_coordinates(self, latitude: float, longitude: float) -> None:
+        """Set the active room site's coordinates for solar and night logic."""
+        self._latitude = latitude
+        self._longitude = longitude
 
     def set_model_manager(self, model_manager: RoomModelManager) -> None:
         """Update the model manager reference (used after full thermal reset)."""
@@ -137,6 +144,8 @@ class CoverOrchestrator:
         has_override: bool,
         window_open: bool = False,
         room_solar: RoomSolar | None = None,
+        time_zone: str | None = None,
+        schedule_blocks_cache: dict[str, dict] | None = None,
     ) -> CoverResult:
         """Process cover control for a room: MPC check, schedule, prediction, evaluate, apply.
 
@@ -202,23 +211,36 @@ class CoverOrchestrator:
                 sched_mode = entry.get("mode", "force")
                 if eid:
                     _sched_st = self.hass.states.get(eid)
+                    blocks = await read_schedule_blocks(self.hass, eid, schedule_blocks_cache)
+                    configured_zone = getattr(self.hass.config, "time_zone", None)
+                    site_local = bool(time_zone and isinstance(configured_zone, str) and time_zone != configured_zone)
+                    block_data = find_active_block(blocks, time.time(), time_zone) if blocks is not None else None
+                    block_driven = blocks is not None or site_local
                     if sched_mode == "gate":
                         # Gate mode: schedule controls when solar protection is allowed.
                         # No forced position — RoomMind's thermal logic decides the actual position.
                         # Fail-safe: if entity is unavailable, keep solar protection active
                         # to prevent thermal overshoot during temporary HA restarts.
-                        if _sched_st is None:
+                        if block_driven:
+                            _solar_gated = block_data is not None
+                        elif _sched_st is None:
                             _LOGGER.warning(
                                 "Cover gate schedule entity %s unavailable; keeping solar protection active",
                                 eid,
                             )
                         else:
                             _solar_gated = _sched_st.state == "on"
-                    elif _unreadable(_sched_st):
+                    elif block_driven and block_data is None:
+                        _forced_unknown = _forced_unknown or (blocks is None and self._may_still_load(eid))
+                    elif not block_driven and _unreadable(_sched_st):
                         _forced_unknown = _forced_unknown or self._may_still_load(eid)
-                    elif _sched_st is not None and _sched_st.state == "on":
+                    elif block_data is not None or (_sched_st is not None and _sched_st.state == "on"):
                         # Force mode (default): read position attribute and force covers.
-                        _block_pos = _sched_st.attributes.get("position")
+                        _block_pos = (
+                            block_data.get("position")
+                            if block_data is not None
+                            else _sched_st.attributes.get("position")
+                        )
                         if _block_pos is None:
                             _LOGGER.warning(
                                 "Cover schedule entity %s has no 'position' attribute; defaulting to 0%% (closed)",
@@ -234,8 +256,8 @@ class CoverOrchestrator:
             _offset = room.get("covers_night_close_offset_minutes", 0)
             _check_ts = time.time() - _offset * 60
             _elev = solar_elevation(
-                self.hass.config.latitude,
-                self.hass.config.longitude,
+                self._latitude,
+                self._longitude,
                 _check_ts,
             )
             _night_elev_threshold = room.get("covers_night_close_elevation", 0)
@@ -260,12 +282,12 @@ class CoverOrchestrator:
         _oriented_q_solar = q_solar
         if _surface_azimuths and q_solar > 0:
             _now = time.time()
-            _sun_az = solar_azimuth(self.hass.config.latitude, self.hass.config.longitude, _now)
+            _sun_az = solar_azimuth(self._latitude, self._longitude, _now)
             if can_cool:
                 # GHI strength while the sun is on this facade, see _sunlit_weight()
                 _oriented_q_solar = q_solar * self._sunlit_weight(_sun_az, _surface_azimuths)
             else:
-                _sun_el = solar_elevation(self.hass.config.latitude, self.hass.config.longitude, _now)
+                _sun_el = solar_elevation(self._latitude, self._longitude, _now)
                 _factors = [surface_irradiance_factor(_sun_az, _sun_el, az) for az in _surface_azimuths]
                 _oriented_q_solar = q_solar * (sum(_factors) / len(_factors))
 
@@ -595,8 +617,8 @@ class CoverOrchestrator:
         is: the learned and the default solar gain are both per unit GHI, and
         scaling by the vertical incidence factor halved the load at noon.
         """
-        lat = self.hass.config.latitude
-        lon = self.hass.config.longitude
+        lat = self._latitude
+        lon = self._longitude
         series = build_solar_series(
             lat, lon, n_steps, dt_minutes=COVER_PREDICTION_DT_MINUTES, cloud_series=self._cloud_series
         )
@@ -626,8 +648,8 @@ class CoverOrchestrator:
         self, n_steps: int, surface_azimuths: list[float] | None, room_solar: RoomSolar | None = None
     ) -> list[float]:
         """Unshaded solar series for the cover lookahead, oriented when azimuths are known."""
-        lat = self.hass.config.latitude
-        lon = self.hass.config.longitude
+        lat = self._latitude
+        lon = self._longitude
         if room_solar is not None:
             series = build_solar_series(
                 lat, lon, n_steps, dt_minutes=COVER_PREDICTION_DT_MINUTES, cloud_series=self._cloud_series
