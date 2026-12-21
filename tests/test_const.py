@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -17,6 +19,13 @@ from custom_components.roommind.const import (
     is_override_suppressed,
     presence_override_mode,
 )
+
+
+def test_runtime_version_matches_manifest() -> None:
+    """The loaded runtime version must match the packaged release version."""
+    manifest_path = Path(__file__).parents[1] / "custom_components" / "roommind" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert const.VERSION == manifest["version"]
 
 
 class TestIsOverrideActive:
