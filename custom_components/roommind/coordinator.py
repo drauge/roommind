@@ -3075,6 +3075,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         return {
             site_id: {
                 "environment_available": runtime.environment.available,
+                "outdoor_temp": runtime.environment.outdoor_temp,
                 "outdoor_temp_source": runtime.environment.outdoor_temp_source,
                 "presence_state": runtime.presence_state,
                 "price_status": self._site_manager.price_manager(site_id).status(),

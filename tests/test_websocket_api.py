@@ -170,6 +170,63 @@ async def test_site_admin_api_crud_reorder_and_safe_delete(ws_hass, store, conne
 
 
 @pytest.mark.asyncio
+async def test_list_rooms_returns_isolated_site_summaries(ws_hass, store, connection):
+    """The dashboard receives outdoor and price state for each home, never one global value."""
+    await store.async_load()
+    await store.async_save_site(
+        "default",
+        {
+            **store.get_site("default"),
+            "name": "VNO",
+            "price_entity": "sensor.vno_price",
+        },
+    )
+    await store.async_save_site(
+        "ams",
+        {
+            "site_id": "ams",
+            "name": "AMS",
+            "time_zone": "Europe/Amsterdam",
+            "latitude": 52.37,
+            "longitude": 4.9,
+            "price_entity": "sensor.ams_price",
+            "vacation_until": None,
+            "presence_enabled": False,
+        },
+    )
+    connection.user.is_admin = True
+    coordinator = MagicMock()
+    coordinator.rooms = {}
+    coordinator.outdoor_temp_effective = 5.0
+    coordinator.outdoor_humidity = None
+    coordinator.price_status.return_value = None
+    coordinator.site_statuses.return_value = {
+        "default": {
+            "outdoor_temp": -2.0,
+            "presence_state": "home",
+            "price_status": {"entity_id": "sensor.vno_price", "level": "cheap"},
+        },
+        "ams": {
+            "outdoor_temp": 7.0,
+            "presence_state": "away",
+            "price_status": {"entity_id": "sensor.ams_price", "level": "expensive"},
+        },
+    }
+    ws_hass.data[DOMAIN]["coordinator"] = coordinator
+
+    await _list_rooms(ws_hass, connection, {"id": 42, "type": "roommind/rooms/list"})
+
+    summaries = connection.send_result.call_args.args[1]["site_summaries"]
+    assert summaries["default"]["outdoor_temp"] == -2.0
+    assert summaries["default"]["price_entity"] == "sensor.vno_price"
+    assert summaries["default"]["price_status"]["level"] == "cheap"
+    assert summaries["ams"]["outdoor_temp"] == 7.0
+    assert summaries["ams"]["price_entity"] == "sensor.ams_price"
+    assert summaries["ams"]["price_status"]["level"] == "expensive"
+    assert summaries["ams"]["anyone_home"] is False
+
+
+@pytest.mark.asyncio
 async def test_save_site_rejects_bad_zone_and_cross_site_entity_reuse(ws_hass, store, connection):
     await store.async_load()
     await _save_site(

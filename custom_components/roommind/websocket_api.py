@@ -638,6 +638,26 @@ async def websocket_list_rooms(
     sites = store.get_sites()
     if len(sites) > 1 and connection.user is not None and connection.user.is_admin:
         payload["site_names"] = {site_id: site.get("name", site_id) for site_id, site in sites.items()}
+        site_statuses = coordinator.site_statuses() if coordinator else {}
+        now = time.time()
+        payload["site_summaries"] = {
+            site_id: {
+                "name": site.get("name", site_id),
+                "outdoor_temp": site_statuses.get(site_id, {}).get("outdoor_temp"),
+                "price_entity": site.get("price_entity", ""),
+                "price_status": site_statuses.get(site_id, {}).get("price_status"),
+                "vacation_active": bool(site.get("vacation_until") and now < site["vacation_until"]),
+                "vacation_until": site.get("vacation_until"),
+                "presence_enabled": site.get("presence_enabled", False),
+                "presence_persons": site.get("presence_persons", []),
+                "presence_away_action": site.get("presence_away_action", "eco"),
+                "anyone_home": site_statuses.get(site_id, {}).get("presence_state") != "away",
+                "outdoor_heating_max": site.get("outdoor_heating_max", DEFAULT_OUTDOOR_HEATING_MAX),
+                "schedule_off_action": site.get("schedule_off_action", "eco"),
+                "climate_control_active": site.get("climate_control_active", True),
+            }
+            for site_id, site in sites.items()
+        }
     connection.send_result(msg["id"], payload)
 
 

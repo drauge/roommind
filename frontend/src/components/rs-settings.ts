@@ -14,7 +14,6 @@ import type {
   NotificationTarget,
   CompressorGroup,
   RoomWithoutArea,
-  PriceStatus,
   PresenceAwayAction,
 } from "../types";
 import { localize } from "../utils/localize";
@@ -25,7 +24,6 @@ import { formatMinutes, formatNumber, formatPercent } from "../utils/format";
 import { learningRoomIds } from "../utils/learning";
 import { moldDeltaText } from "../utils/mold";
 import { formatTempLocale, tempUnit } from "../utils/temperature";
-import { describePriceStatus } from "../utils/price-status";
 import { fanModeLabel, type FanModeOption } from "../utils/device-utils";
 import { formatTimeOfDay, timeLocale } from "../utils/time-format";
 import { tokens, alertStyles } from "../styles/tokens";
@@ -92,7 +90,6 @@ const SETTINGS: [keyof GlobalSettings, SettingSync][] = [
   ["learning_disabled_rooms", plain("learningDisabledRooms", [])],
   ["outdoor_temp_sensor", plain("outdoorTempSensor", "")],
   ["flow_temp_sensor", plain("flowTempSensor", "")],
-  ["price_entity", plain("priceEntity", "")],
   ["outdoor_humidity_sensor", plain("outdoorHumiditySensor", "")],
   ["outdoor_cooling_min", plain("outdoorCoolingMin", 16)],
   ["outdoor_heating_max", plain("outdoorHeatingMax", 22)],
@@ -195,7 +192,6 @@ export class RsSettings extends LitElement {
   @property({ attribute: false }) public hass!: HomeAssistant;
   @property({ attribute: false }) public rooms: Record<string, RoomConfig> = {};
   @property({ attribute: false }) public roomsWithoutArea: RoomWithoutArea[] = [];
-  @property({ attribute: false }) public priceStatus: PriceStatus | null = null;
   /** Requested category (from the URL); unknown or unavailable ones fall back. */
   @property({ type: String }) public category = "";
   /** List and panel side by side; otherwise list, then the panel as a subpage. */
@@ -207,7 +203,6 @@ export class RsSettings extends LitElement {
   @state() private _learningDisabledRooms: string[] = [];
   @state() private _outdoorTempSensor = "";
   @state() private _flowTempSensor = "";
-  @state() private _priceEntity = "";
   @state() private _outdoorHumiditySensor = "";
   @state() private _outdoorCoolingMin = 16;
   @state() private _outdoorHeatingMax = 22;
@@ -499,12 +494,7 @@ export class RsSettings extends LitElement {
           @setting-changed=${this._onSettingChanged}
         ></rs-settings-sensors>`;
       case "price":
-        return html`<rs-settings-price
-          .hass=${this.hass}
-          .priceEntity=${this._priceEntity}
-          .status=${this.priceStatus}
-          @setting-changed=${this._onSettingChanged}
-        ></rs-settings-price>`;
+        return html`<rs-settings-price .hass=${this.hass}></rs-settings-price>`;
       case "control":
         return html`<rs-settings-control
           .hass=${this.hass}
@@ -710,13 +700,9 @@ export class RsSettings extends LitElement {
         };
       }
       case "price": {
-        if (!this._priceEntity) return { text: localize("settings.summary.not_set_up", l) };
-        const s = describePriceStatus(this.priceStatus, this._priceEntity, l);
-        if (s.state === "waiting") return { text: localize("settings.price_waiting", l) };
-        if (s.state === "unreadable") {
-          return { text: localize("settings.summary.price_unreadable", l) };
-        }
-        return { text: `${localize("settings.price_now", l, { level: s.level })} · ${s.detail}` };
+        const count = new Set(Object.values(this.rooms).map((room) => room.site_id ?? "default"))
+          .size;
+        return { text: localize("sites.summary", l, { count: count || 1 }) };
       }
       case "learning": {
         const ids = learningRoomIds(this.rooms);

@@ -327,6 +327,7 @@ export interface SiteConfig {
   room_count?: number;
   status?: {
     environment_available?: boolean;
+    outdoor_temp?: number | null;
     outdoor_temp_source?: string;
     presence_state?: "home" | "away" | "unknown";
     price_status?: PriceStatus | null;

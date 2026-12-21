@@ -16,10 +16,15 @@ export interface HouseSummary {
   vacationActive: boolean;
   vacationUntil: number | null;
   presenceEnabled: boolean;
+  presencePersons?: string[];
+  presenceAwayAction?: "eco" | "off" | "away";
   anyoneHome: boolean;
   outdoorTemp: number | null;
   priceEntity: string;
   priceStatus: PriceStatus | null;
+  outdoorHeatingMax?: number;
+  scheduleOffAction?: "eco" | "off";
+  climateControlActive?: boolean;
 }
 
 const PRICE_LEVEL_KEYS: Record<"cheap" | "normal" | "expensive", TranslationKey> = {
@@ -41,6 +46,7 @@ export class RsDashboard extends LitElement {
   @property({ type: Boolean }) public climateControlActive = true;
   @property({ attribute: false }) public summary!: HouseSummary;
   @property({ attribute: false }) public siteNames: Record<string, string> = {};
+  @property({ attribute: false }) public siteSummaries: Record<string, HouseSummary> = {};
 
   static styles = [tokens, dashboardStyles];
 
@@ -55,7 +61,7 @@ export class RsDashboard extends LitElement {
     const hidden = new Set(this.hiddenRooms);
     const visible = this.infos.filter((i) => !hidden.has(i.area.area_id));
     if (visible.length === 0) {
-      return html`${this._renderPills(visible)}
+      return html`${this._renderPills(visible, this.summary)}
         <div class="placeholder">
           <ha-icon icon="mdi:eye-off-outline"></ha-icon>
           <p>${localize("panel.all_hidden", l)}</p>
@@ -64,16 +70,18 @@ export class RsDashboard extends LitElement {
     }
     const siteIds = [...new Set(visible.map((info) => info.config?.site_id ?? "default"))];
     const multiSite = Object.keys(this.siteNames).length > 1 || siteIds.length > 1;
+    if (!multiSite) {
+      return html`${this._renderPills(visible, this.summary)} ${this._renderRoomGroups(visible)}`;
+    }
     return html`
-      ${this._renderPills(visible)}
-      ${siteIds.map(
-        (siteId) => html`
-          ${multiSite ? html`<h2 class="floor">${this.siteNames[siteId] ?? siteId}</h2>` : nothing}
-          ${this._renderRoomGroups(
-            visible.filter((info) => (info.config?.site_id ?? "default") === siteId),
-          )}
-        `,
-      )}
+      ${siteIds.map((siteId) => {
+        const siteRooms = visible.filter((info) => (info.config?.site_id ?? "default") === siteId);
+        return html`
+          <h2 class="floor">${this.siteNames[siteId] ?? siteId}</h2>
+          ${this._renderPills(siteRooms, this.siteSummaries[siteId] ?? null)}
+          ${this._renderRoomGroups(siteRooms)}
+        `;
+      })}
     `;
   }
 
@@ -106,9 +114,8 @@ export class RsDashboard extends LitElement {
     )}`;
   }
 
-  private _renderPills(visible: AreaInfo[]) {
+  private _renderPills(visible: AreaInfo[], summary: HouseSummary | null) {
     const l = this.hass.language;
-    const s = this.summary;
     // Rooms RoomMind controls: outdoor areas and rooms without devices only measure
     const configured = visible.filter((i) => hasDevices(i.config) && !i.config?.is_outdoor);
     const heating = visible.filter((i) => i.config?.live?.mode === "heating").length;
@@ -118,11 +125,11 @@ export class RsDashboard extends LitElement {
         i.config?.live?.mold_risk_level === "warning" ||
         i.config?.live?.mold_risk_level === "critical",
     ).length;
-    const level = s.priceEntity ? s.priceStatus?.level : null;
+    const level = summary?.priceEntity ? summary.priceStatus?.level : null;
     const vacationUntil =
-      s.vacationActive && s.vacationUntil && s.vacationUntil < VACATION_SENTINEL
+      summary?.vacationActive && summary.vacationUntil && summary.vacationUntil < VACATION_SENTINEL
         ? new Intl.DateTimeFormat(l, { day: "numeric", month: "short" }).format(
-            new Date(s.vacationUntil * 1000),
+            new Date(summary.vacationUntil * 1000),
           )
         : null;
 
@@ -142,11 +149,11 @@ export class RsDashboard extends LitElement {
             >${localize("panel.pill.cooling", l)} <b>${cooling}</b></rs-pill
           >`
         : nothing,
-      s.outdoorTemp != null
+      summary?.outdoorTemp != null
         ? html`<rs-pill icon="mdi:thermometer"
             >${localize("panel.pill.outdoor", l)}
             <b
-              >${formatTempLocale(s.outdoorTemp, this.hass)}&nbsp;${tempUnit(this.hass)}</b
+              >${formatTempLocale(summary.outdoorTemp, this.hass)}&nbsp;${tempUnit(this.hass)}</b
             ></rs-pill
           >`
         : nothing,
@@ -158,7 +165,7 @@ export class RsDashboard extends LitElement {
             <b>${localize(PRICE_LEVEL_KEYS[level], l)}</b></rs-pill
           >`
         : nothing,
-      s.vacationActive
+      summary?.vacationActive
         ? html`<rs-pill icon="mdi:airplane" tone="ok"
             >${
               vacationUntil
@@ -167,7 +174,7 @@ export class RsDashboard extends LitElement {
             }</rs-pill
           >`
         : nothing,
-      s.presenceEnabled && !s.anyoneHome
+      summary?.presenceEnabled && !summary.anyoneHome
         ? html`<rs-pill icon="mdi:home-export-outline">${localize("panel.pill.away", l)}</rs-pill>`
         : nothing,
       mold

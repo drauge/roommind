@@ -49,6 +49,22 @@ const ESC_KEEPING_TAGS = new Set([
   "HA-LIST-ITEM",
 ]);
 
+interface SiteSummaryResponse {
+  name: string;
+  outdoor_temp: number | null;
+  price_entity: string;
+  price_status: PriceStatus | null;
+  vacation_active: boolean;
+  vacation_until: number | null;
+  presence_enabled: boolean;
+  presence_persons: string[];
+  presence_away_action: PresenceAwayAction;
+  anyone_home: boolean;
+  outdoor_heating_max: number;
+  schedule_off_action: "eco" | "off";
+  climate_control_active: boolean;
+}
+
 @customElement("roommind-panel")
 export class RoomMindPanel extends LitElement {
   @property({ attribute: false }) public hass!: HomeAssistant;
@@ -83,6 +99,7 @@ export class RoomMindPanel extends LitElement {
   @state() private _priceEntity = "";
   @state() private _outdoorHeatingMax = 22;
   @state() private _priceStatus: PriceStatus | null = null;
+  @state() private _siteSummaries: Record<string, HouseSummary> = {};
   @state() private _valveProtectionEnabled = false;
   @state() private _coilDryEnabled = false;
   @state() private _coilDryMinutes = 20;
@@ -543,28 +560,31 @@ export class RoomMindPanel extends LitElement {
       const area = this.hass?.areas?.[this._selectedAreaId];
       if (area) {
         const config = this._rooms[this._selectedAreaId] ?? null;
+        const siteSummary = this._siteSummaries[config?.site_id ?? "default"];
         return html`
           <rs-room-detail
             .area=${area}
             .config=${config}
             .rooms=${this._rooms}
             .hass=${this.hass}
-            .presenceEnabled=${this._presenceEnabled}
-            .priceConfigured=${!!this._priceEntity}
-            .presencePersons=${this._presencePersons}
-            .climateControlActive=${this._climateControlActive}
-            .scheduleOffAction=${this._scheduleOffAction}
-            .presenceAwayAction=${this._presenceAwayAction}
+            .presenceEnabled=${siteSummary?.presenceEnabled ?? this._presenceEnabled}
+            .priceConfigured=${!!(siteSummary?.priceEntity ?? this._priceEntity)}
+            .presencePersons=${siteSummary?.presencePersons ?? this._presencePersons}
+            .climateControlActive=${
+              this._climateControlActive && (siteSummary?.climateControlActive ?? true)
+            }
+            .scheduleOffAction=${siteSummary?.scheduleOffAction ?? this._scheduleOffAction}
+            .presenceAwayAction=${siteSummary?.presenceAwayAction ?? this._presenceAwayAction}
             .valveProtectionEnabled=${this._valveProtectionEnabled}
             .controlMode=${this._controlMode}
-            .outdoorHeatingMax=${this._outdoorHeatingMax}
+            .outdoorHeatingMax=${siteSummary?.outdoorHeatingMax ?? this._outdoorHeatingMax}
             .coilDryEnabled=${this._coilDryEnabled}
             .coilDryMinutes=${this._coilDryMinutes}
             .coilDryMode=${this._coilDryMode}
             .coilDryFanMode=${this._coilDryFanMode}
-            .outdoorTemp=${this._outdoorTemp}
-            .vacationActive=${this._vacationActive}
-            .vacationUntil=${this._vacationUntil}
+            .outdoorTemp=${siteSummary?.outdoorTemp ?? this._outdoorTemp}
+            .vacationActive=${siteSummary?.vacationActive ?? this._vacationActive}
+            .vacationUntil=${siteSummary?.vacationUntil ?? this._vacationUntil}
             .moldDetectionEnabled=${this._moldDetectionEnabled}
             .moldPreventionEnabled=${this._moldPreventionEnabled}
             .moldPreventionIntensityGlobal=${this._moldPreventionIntensity}
@@ -622,6 +642,7 @@ export class RoomMindPanel extends LitElement {
       .controlMode=${common.controlMode}
       .climateControlActive=${common.climateControlActive}
       .siteNames=${this._siteNames}
+      .siteSummaries=${this._siteSummaries}
       .summary=${summary}
       @area-selected=${this._onAreaSelected}
       @room-updated=${this._onRoomUpdated}
@@ -634,7 +655,6 @@ export class RoomMindPanel extends LitElement {
       .hass=${this.hass}
       .rooms=${this._rooms}
       .roomsWithoutArea=${this._roomsWithoutArea}
-      .priceStatus=${this._priceStatus}
       .category=${this._settingsCategory}
       .wide=${this._wide}
       @settings-category-changed=${this._onSettingsCategoryChanged}
@@ -705,6 +725,7 @@ export class RoomMindPanel extends LitElement {
         floor_order?: string[];
         ha_floor_order?: string[];
         site_names?: Record<string, string>;
+        site_summaries?: Record<string, SiteSummaryResponse>;
         control_mode: "mpc" | "bangbang";
         climate_control_active: boolean;
         presence_enabled: boolean;
@@ -744,6 +765,25 @@ export class RoomMindPanel extends LitElement {
       }
       this._haFloorOrder = result.ha_floor_order ?? [];
       this._siteNames = result.site_names ?? {};
+      this._siteSummaries = Object.fromEntries(
+        Object.entries(result.site_summaries ?? {}).map(([siteId, site]) => [
+          siteId,
+          {
+            vacationActive: site.vacation_active,
+            vacationUntil: site.vacation_until,
+            presenceEnabled: site.presence_enabled,
+            presencePersons: site.presence_persons,
+            presenceAwayAction: site.presence_away_action,
+            anyoneHome: site.anyone_home,
+            outdoorTemp: site.outdoor_temp,
+            priceEntity: site.price_entity,
+            priceStatus: site.price_status,
+            outdoorHeatingMax: site.outdoor_heating_max,
+            scheduleOffAction: site.schedule_off_action,
+            climateControlActive: site.climate_control_active,
+          },
+        ]),
+      );
       this._outdoorTemp = result.outdoor_temp ?? null;
       this._controlMode = result.control_mode ?? "mpc";
       this._climateControlActive = result.climate_control_active ?? true;
