@@ -1,0 +1,90 @@
+{
+  "purpose": "Private deployment overlay. Remove this one file before proposing the generic feature upstream.",
+  "schema_version": 1,
+  "default_site_id": "default",
+  "sites": {
+    "default": {
+      "name": "VNO",
+      "time_zone": "Europe/Vilnius",
+      "latitude": 54.6872,
+      "longitude": 25.2797,
+      "weather_entity": "weather.vilnius_vilkpede",
+      "outdoor_temp_sensor": "",
+      "outdoor_humidity_sensor": "",
+      "flow_temp_sensor": "",
+      "climate_control_active": false,
+      "outdoor_heating_max": 24.5,
+      "energy_sources": [
+        {
+          "id": "district_heat",
+          "name": "Central heating",
+          "kind": "district_heat",
+          "price_entity": ""
+        },
+        {
+          "id": "electricity",
+          "name": "Elektrum PRAKTIŠKAS 23",
+          "kind": "electricity",
+          "price_entity": "sensor.vno_electricity_prices_lt"
+        }
+      ],
+      "default_energy_source_id": "district_heat"
+    },
+    "ams": {
+      "name": "AMS",
+      "time_zone": "Europe/Amsterdam",
+      "latitude": 52.3676,
+      "longitude": 4.9041,
+      "weather_entity": "weather.buienradar",
+      "outdoor_temp_sensor": "",
+      "outdoor_humidity_sensor": "",
+      "flow_temp_sensor": "",
+      "climate_control_active": false,
+      "energy_sources": [
+        {
+          "id": "gas",
+          "name": "Gas heating",
+          "kind": "gas",
+          "price_entity": ""
+        },
+        {
+          "id": "electricity",
+          "name": "Zonneplan electricity",
+          "kind": "electricity",
+          "price_entity": "sensor.zonneplan_current_electricity_tariff"
+        }
+      ],
+      "default_energy_source_id": "gas"
+    }
+  },
+  "room_energy_sources": {
+    "spalnia": {
+      "site_id": "default",
+      "energy_source_id": "district_heat",
+      "device_energy_sources": {
+        "climate.spalnia_vno_spalnia": "district_heat"
+      }
+    },
+    "gostinaia": {
+      "site_id": "default",
+      "energy_source_id": "district_heat",
+      "device_energy_sources": {
+        "climate.gostinaia_vno_gostinaia": "district_heat"
+      }
+    },
+    "living_room": {
+      "site_id": "ams",
+      "energy_source_id": "gas",
+      "device_energy_sources": {
+        "climate.living_room_living_room": "gas"
+      }
+    }
+  },
+  "planned_rooms": {
+    "vno_bathroom": {
+      "site_id": "default",
+      "energy_source_id": "electricity",
+      "note": "Create only after the bathroom area and electric floor-heating device exist in Home Assistant."
+    }
+  }
+}

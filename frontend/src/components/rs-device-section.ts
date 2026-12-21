@@ -1,6 +1,12 @@
 import { LitElement, html, css, nothing, type PropertyValues } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
-import type { HomeAssistant, HassArea, DeviceConfig, DeviceType } from "../types";
+import type {
+  HomeAssistant,
+  HassArea,
+  DeviceConfig,
+  DeviceType,
+  EnergySourceConfig,
+} from "../types";
 import { getEntitiesForArea } from "../utils/room-state";
 import { localize } from "../utils/localize";
 import { getSelectValue, openEntityInfo } from "../utils/events";
@@ -52,6 +58,8 @@ export class RsDeviceSection extends LitElement {
   @property({ attribute: false }) public hass!: HomeAssistant;
   @property({ attribute: false }) public area!: HassArea;
   @property({ attribute: false }) public devices: DeviceConfig[] = [];
+  @property({ attribute: false }) public energySources: EnergySourceConfig[] = [];
+  @property({ type: String }) public roomEnergySourceId = "";
   @property({ type: String }) public selectedTempSensor = "";
   @property({ attribute: false }) public valveProtectionExclude: Set<string> = new Set();
   @property({ type: Boolean }) public valveProtectionEnabled = false;
@@ -482,6 +490,7 @@ export class RsDeviceSection extends LitElement {
     const external = !this._areaClimateIds().includes(id);
     const secondary = [
       localize(device.type === "trv" ? "devices.type_thermostat" : "devices.type_ac", l),
+      this._energyName(device),
       status.text,
       external ? localize("devices.other_area", l) : "",
     ].filter(Boolean);
@@ -612,12 +621,43 @@ export class RsDeviceSection extends LitElement {
         ${hasSensor ? nothing : html`<p class="note">${localize("devices.managed_note", l)}</p>`}
       </div>
 
+      ${this.energySources.length ? this._renderEnergySourceGroup(device) : nothing}
       ${hasSensor && !hasValve ? this._renderControlGroup(device) : nothing}
       ${hasValve && device.valve_thermostat_off ? nothing : this._renderIdleGroup(device)}
       ${isTrv && (showValve || this.valveProtectionEnabled) ? this._renderValveGroup(device) : nothing}
       ${device.type === "ac" ? this._renderCoilDryGroup(device) : nothing}
       <div class="group">${this._renderRemove(device)}</div>
     `;
+  }
+
+  private _energyName(device: DeviceConfig): string {
+    const sourceId = device.energy_source_id || this.roomEnergySourceId;
+    return this.energySources.find((source) => source.id === sourceId)?.name ?? "";
+  }
+
+  private _renderEnergySourceGroup(device: DeviceConfig) {
+    const l = this.hass.language;
+    const roomSource = this.energySources.find((source) => source.id === this.roomEnergySourceId);
+    return html`<div class="group">
+      <h4 class="group-title">${localize("energy.device_source", l)}</h4>
+      <ha-select
+        .label=${localize("energy.device_source", l)}
+        .value=${device.energy_source_id || "__room_default__"}
+        @selected=${(event: Event) =>
+          this._onDeviceEnergySourceChange(
+            device.entity_id,
+            getSelectValue(event) === "__room_default__" ? "" : getSelectValue(event),
+          )}
+      >
+        <ha-list-item value="__room_default__"
+          >${localize("energy.inherit_room", l, { source: roomSource?.name ?? "—" })}</ha-list-item
+        >
+        ${this.energySources.map(
+          (source) => html`<ha-list-item value=${source.id}>${source.name}</ha-list-item>`,
+        )}
+      </ha-select>
+      <p class="note">${localize("energy.device_hint", l)}</p>
+    </div>`;
   }
 
   private _renderControlGroup(device: DeviceConfig) {
@@ -1399,6 +1439,18 @@ export class RsDeviceSection extends LitElement {
       d.type === "trv" ? { ...d, heating_system_type: value } : d,
     );
     this._fireDeviceChanged(newDevices);
+  }
+
+  private _onDeviceEnergySourceChange(entityId: string, sourceId: string) {
+    this._fireDeviceChanged(
+      this.devices.map((device) => {
+        if (device.entity_id !== entityId) return device;
+        const changed = { ...device };
+        if (sourceId) changed.energy_source_id = sourceId;
+        else delete changed.energy_source_id;
+        return changed;
+      }),
+    );
   }
 
   private _fireDeviceChanged(devices: DeviceConfig[]) {

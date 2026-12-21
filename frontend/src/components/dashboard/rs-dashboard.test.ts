@@ -65,25 +65,25 @@ test("renders outdoor temperature and price level inside their own home section"
     floors: {},
     states: {},
   } as unknown as HomeAssistant;
-  dashboard.infos = [room("living", "default"), room("studio", "ams")];
-  dashboard.siteNames = { default: "VNO", ams: "AMS" };
+  dashboard.infos = [room("living", "default"), room("studio", "site_b")];
+  dashboard.siteNames = { default: "Home A", site_b: "Home B" };
   dashboard.siteSummaries = {
-    default: summary(-2, "sensor.vno_price", "cheap"),
-    ams: summary(7, "sensor.ams_price", "expensive"),
+    default: summary(-2, "sensor.home_a_price", "cheap"),
+    site_b: summary(7, "sensor.home_b_price", "expensive"),
   };
   dashboard.summary = summary(99, "sensor.legacy", "expensive");
   document.body.append(dashboard);
   await dashboard.updateComplete;
 
   const headings = [...dashboard.shadowRoot!.querySelectorAll("h2")];
-  expect(headings.map((heading) => heading.textContent!.trim())).toEqual(["VNO", "AMS"]);
-  const vnoPills = headings[0].nextElementSibling!.textContent!.replace(/\s+/g, " ");
-  const amsPills = headings[1].nextElementSibling!.textContent!.replace(/\s+/g, " ");
-  expect(vnoPills).toContain("-2");
-  expect(vnoPills).toContain("cheap");
-  expect(vnoPills).not.toContain("expensive");
-  expect(amsPills).toContain("7");
-  expect(amsPills).toContain("expensive");
-  expect(amsPills).not.toContain("cheap");
+  expect(headings.map((heading) => heading.textContent!.trim())).toEqual(["Home A", "Home B"]);
+  const homeAPills = headings[0].nextElementSibling!.textContent!.replace(/\s+/g, " ");
+  const homeBPills = headings[1].nextElementSibling!.textContent!.replace(/\s+/g, " ");
+  expect(homeAPills).toContain("-2");
+  expect(homeAPills).toContain("cheap");
+  expect(homeAPills).not.toContain("expensive");
+  expect(homeBPills).toContain("7");
+  expect(homeBPills).toContain("expensive");
+  expect(homeBPills).not.toContain("cheap");
   expect(dashboard.shadowRoot!.textContent).not.toContain("99");
 });

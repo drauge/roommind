@@ -148,25 +148,25 @@ def _site_message(site_id: str, name: str, **changes: object) -> dict[str, objec
 async def test_site_admin_api_crud_reorder_and_safe_delete(ws_hass, store, connection):
     """The strict admin API persists order and never cascades a referenced-site delete."""
     await store.async_load()
-    await _save_site(ws_hass, connection, {"id": 40, **_site_message("ams", "Amsterdam")})
-    assert store.get_site("ams")["time_zone"] == "Europe/Amsterdam"
+    await _save_site(ws_hass, connection, {"id": 40, **_site_message("site_b", "Home B")})
+    assert store.get_site("site_b")["time_zone"] == "Europe/Amsterdam"
 
     connection.send_result.reset_mock()
     await _list_sites(ws_hass, connection, {"id": 41, "type": "roommind/sites/list"})
     listed = connection.send_result.call_args.args[1]
-    assert [site["site_id"] for site in listed["sites"]] == ["default", "ams"]
+    assert [site["site_id"] for site in listed["sites"]] == ["default", "site_b"]
 
     await _reorder_sites(
         ws_hass,
         connection,
-        {"id": 42, "type": "roommind/sites/reorder", "site_order": ["ams", "default"]},
+        {"id": 42, "type": "roommind/sites/reorder", "site_order": ["site_b", "default"]},
     )
-    assert list(store.get_sites()) == ["ams", "default"]
+    assert list(store.get_sites()) == ["site_b", "default"]
 
-    await store.async_save_room("living", {"site_id": "ams"})
-    await _delete_site(ws_hass, connection, {"id": 43, "type": "roommind/sites/delete", "site_id": "ams"})
+    await store.async_save_room("living", {"site_id": "site_b"})
+    await _delete_site(ws_hass, connection, {"id": 43, "type": "roommind/sites/delete", "site_id": "site_b"})
     assert connection.send_error.call_args.args[1] == "site_in_use"
-    assert store.get_room("living")["site_id"] == "ams"
+    assert store.get_room("living")["site_id"] == "site_b"
 
 
 @pytest.mark.asyncio
@@ -177,19 +177,19 @@ async def test_list_rooms_returns_isolated_site_summaries(ws_hass, store, connec
         "default",
         {
             **store.get_site("default"),
-            "name": "VNO",
-            "price_entity": "sensor.vno_price",
+            "name": "Home A",
+            "price_entity": "sensor.home_a_price",
         },
     )
     await store.async_save_site(
-        "ams",
+        "site_b",
         {
-            "site_id": "ams",
-            "name": "AMS",
+            "site_id": "site_b",
+            "name": "Home B",
             "time_zone": "Europe/Amsterdam",
             "latitude": 52.37,
             "longitude": 4.9,
-            "price_entity": "sensor.ams_price",
+            "price_entity": "sensor.home_b_price",
             "vacation_until": None,
             "presence_enabled": False,
         },
@@ -204,12 +204,12 @@ async def test_list_rooms_returns_isolated_site_summaries(ws_hass, store, connec
         "default": {
             "outdoor_temp": -2.0,
             "presence_state": "home",
-            "price_status": {"entity_id": "sensor.vno_price", "level": "cheap"},
+            "price_status": {"entity_id": "sensor.home_a_price", "level": "cheap"},
         },
-        "ams": {
+        "site_b": {
             "outdoor_temp": 7.0,
             "presence_state": "away",
-            "price_status": {"entity_id": "sensor.ams_price", "level": "expensive"},
+            "price_status": {"entity_id": "sensor.home_b_price", "level": "expensive"},
         },
     }
     ws_hass.data[DOMAIN]["coordinator"] = coordinator
@@ -218,12 +218,49 @@ async def test_list_rooms_returns_isolated_site_summaries(ws_hass, store, connec
 
     summaries = connection.send_result.call_args.args[1]["site_summaries"]
     assert summaries["default"]["outdoor_temp"] == -2.0
-    assert summaries["default"]["price_entity"] == "sensor.vno_price"
+    assert summaries["default"]["price_entity"] == "sensor.home_a_price"
     assert summaries["default"]["price_status"]["level"] == "cheap"
-    assert summaries["ams"]["outdoor_temp"] == 7.0
-    assert summaries["ams"]["price_entity"] == "sensor.ams_price"
-    assert summaries["ams"]["price_status"]["level"] == "expensive"
-    assert summaries["ams"]["anyone_home"] is False
+    assert summaries["site_b"]["outdoor_temp"] == 7.0
+    assert summaries["site_b"]["price_entity"] == "sensor.home_b_price"
+    assert summaries["site_b"]["price_status"]["level"] == "expensive"
+    assert summaries["site_b"]["anyone_home"] is False
+
+
+@pytest.mark.asyncio
+async def test_save_site_persists_multiple_energy_sources(ws_hass, store, connection):
+    await store.async_load()
+    await _save_site(
+        ws_hass,
+        connection,
+        {
+            "id": 47,
+            **_site_message(
+                "site_b",
+                "Home B",
+                price_entity="sensor.gas_tariff",
+                default_energy_source_id="gas",
+                energy_sources=[
+                    {
+                        "id": "electricity",
+                        "name": "Electricity",
+                        "kind": "electricity",
+                        "price_entity": "sensor.power_tariff",
+                    },
+                    {
+                        "id": "gas",
+                        "name": "Gas",
+                        "kind": "gas",
+                        "price_entity": "sensor.gas_tariff",
+                    },
+                ],
+            ),
+        },
+    )
+
+    saved = store.get_site("site_b")
+    assert saved["default_energy_source_id"] == "gas"
+    assert [source["id"] for source in saved["energy_sources"]] == ["electricity", "gas"]
+    assert saved["price_entity"] == "sensor.gas_tariff"
 
 
 @pytest.mark.asyncio
@@ -238,10 +275,10 @@ async def test_save_site_rejects_bad_zone_and_cross_site_entity_reuse(ws_hass, s
 
     connection.send_error.reset_mock()
     await store.async_save_site(
-        "ams",
+        "site_b",
         {
-            "site_id": "ams",
-            "name": "Amsterdam",
+            "site_id": "site_b",
+            "name": "Home B",
             "time_zone": "Europe/Amsterdam",
             "latitude": 52.37,
             "longitude": 4.9,
@@ -263,8 +300,8 @@ async def test_save_site_rejects_bad_zone_and_cross_site_entity_reuse(ws_hass, s
         {
             "id": 46,
             "type": "roommind/rooms/save",
-            "area_id": "ams_room",
-            "site_id": "ams",
+            "area_id": "site_b_room",
+            "site_id": "site_b",
             "thermostats": ["climate.shared"],
         },
     )
@@ -275,8 +312,8 @@ def test_site_schema_is_strict_about_domains_and_unknown_fields():
     import voluptuous as vol
 
     schema = websocket_save_site._ws_schema
-    valid = {"id": 1, **_site_message("ams", "Amsterdam")}
-    assert schema({**valid, "weather_entity": "weather.ams"})["site_id"] == "ams"
+    valid = {"id": 1, **_site_message("site_b", "Home B")}
+    assert schema({**valid, "weather_entity": "weather.site_b"})["site_id"] == "site_b"
     for invalid in (
         {"weather_entity": "sensor.not_weather"},
         {"outdoor_temp_sensor": "weather.not_a_sensor"},

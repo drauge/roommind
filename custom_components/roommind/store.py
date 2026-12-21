@@ -141,7 +141,10 @@ class RoomMindStore:
         sites: dict[str, dict] = self._settings["sites"]
         validated_sites: dict[str, dict] = {}
         for site_id, raw in sites.items():
-            validated_sites[site_id] = validate_site(site_id, raw)
+            validated = validate_site(site_id, raw)
+            validated_sites[site_id] = validated
+            if validated != raw:
+                sites_migrated = True
         self._settings["sites"] = validated_sites
         default_id = self._settings.get("default_site_id")
         if default_id not in validated_sites:
@@ -259,6 +262,23 @@ class RoomMindStore:
         validate_site_id(site_id)
         current = self.get_site(site_id) or {}
         candidate = validate_site(site_id, {**current, **config, "site_id": site_id})
+        source_ids = {source["id"] for source in candidate.get("energy_sources", [])}
+        invalid_refs: list[str] = []
+        for area_id, room in self._data.items():
+            if self.get_room_site_id(room) != site_id:
+                continue
+            room_source = room.get("energy_source_id")
+            if room_source and room_source not in source_ids:
+                invalid_refs.append(f"{area_id} (room: {room_source})")
+            invalid_refs.extend(
+                f"{area_id} ({device.get('entity_id', 'device')}: {device['energy_source_id']})"
+                for device in room.get("devices", [])
+                if device.get("energy_source_id") and device["energy_source_id"] not in source_ids
+            )
+        if invalid_refs:
+            raise SiteValidationError(
+                "Energy source is still used by rooms or devices: " + ", ".join(sorted(invalid_refs))
+            )
         new_settings = copy.deepcopy(self._settings)
         sites = new_settings.setdefault("sites", {})
         sites[site_id] = candidate
@@ -379,6 +399,7 @@ class RoomMindStore:
         room = {
             "area_id": area_id,
             "site_id": config.get("site_id", self.get_default_site_id()),
+            "energy_source_id": config.get("energy_source_id", ""),
             "devices": config.get("devices", []),
             "temperature_sensor": config.get("temperature_sensor", ""),
             "humidity_sensor": config.get("humidity_sensor", ""),
@@ -473,9 +494,28 @@ class RoomMindStore:
 
     async def async_save_room(self, area_id: str, config: dict) -> dict:
         """Create or update room configuration for an area."""
-        site_id = config.get("site_id")
+        existing = self._data.get(area_id, {})
+        site_id = config.get("site_id", existing.get("site_id"))
         if site_id is not None and site_id not in self._settings.get("sites", {}):
             raise SiteValidationError(f"Unknown site '{site_id}'")
+        effective_site_id = site_id or self.get_default_site_id()
+        site = self._settings.get("sites", {}).get(effective_site_id, {})
+        source_ids = {source.get("id") for source in site.get("energy_sources", [])}
+        room_source_id = config.get("energy_source_id", existing.get("energy_source_id", ""))
+        if room_source_id and room_source_id not in source_ids:
+            raise SiteValidationError(f"Unknown energy source '{room_source_id}' for site '{effective_site_id}'")
+        devices = config.get("devices", existing.get("devices", []))
+        invalid_device_sources = sorted(
+            {
+                str(device.get("energy_source_id"))
+                for device in devices
+                if device.get("energy_source_id") and device.get("energy_source_id") not in source_ids
+            }
+        )
+        if invalid_device_sources:
+            raise SiteValidationError(
+                f"Unknown device energy source(s) for site '{effective_site_id}': {', '.join(invalid_device_sources)}"
+            )
         if area_id in self._data:
             room = self._merge_room(area_id, config)
         else:

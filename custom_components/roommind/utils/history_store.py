@@ -33,6 +33,7 @@ DETAIL_FIELDS = [
     "target_reason",
     "mold_boost",
     "price",
+    "price_source_id",
     "price_level",
     "price_shift",
     # Runs starting at this row, summed per history bucket: the bucket keeps only its first
@@ -138,6 +139,7 @@ class HistoryStore:
                     "target_reason": data.get("target_reason", ""),
                     "mold_boost": data.get("mold_boost", ""),
                     "price": data.get("price", ""),
+                    "price_source_id": data.get("price_source_id", ""),
                     "price_level": data.get("price_level", ""),
                     "price_shift": data.get("price_shift", ""),
                     "co2": data.get("co2", ""),
@@ -269,6 +271,7 @@ class HistoryStore:
                 "window_open": bucket[0].get("window_open", ""),
                 "device_setpoint": bucket[0].get("device_setpoint", ""),
                 "target_reason": bucket[0].get("target_reason", ""),
+                "price_source_id": bucket[0].get("price_source_id", ""),
                 "price_level": bucket[0].get("price_level", ""),
             }
             for field in (

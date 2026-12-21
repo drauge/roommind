@@ -650,7 +650,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 if history_runtime is None:
                     continue
                 environment = history_runtime.environment
-                price_manager = self._site_manager.price_manager(site_id)
+                price_source_id = self._room_energy_source_id(room_config)
+                price_manager = self._site_manager.price_manager(site_id, price_source_id)
                 # From the forecast slot where there is one: an Octopus event entity's state is a time
                 price_now = price_manager.signal.price_at(time.time()) if price_manager.signal else None
                 flow_temp = self._read_flow_temp(dict(history_runtime.settings))
@@ -684,6 +685,7 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                             "target_reason": rs.get("target_reason", ""),
                             "mold_boost": rs.get("mold_boost") or "",
                             "price": price_now if price_now is not None else "",
+                            "price_source_id": price_source_id,
                             "price_level": rs.get("price_level") or "",
                             # Signed like the heat side; a cool-only room moves its cool side the other way
                             "price_shift": (rs.get("price_shift_heat") or -(rs.get("price_shift_cool") or 0.0)) or "",
@@ -1285,6 +1287,8 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         room = self._without_pending_override_seed(room)
         room = self._end_override_when_everyone_left(room, settings)
         area_id = room.get("area_id", "unknown")
+        site_id = self._room_site_id(room)
+        self._price_manager = self._site_manager.price_manager(site_id, self._room_energy_source_id(room))
         self._model_inputs.pop(area_id, None)
         if not room.get("is_outdoor", False):
             room = await self._async_adopt_device_setpoints(room, settings)
@@ -3079,6 +3083,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
                 "outdoor_temp_source": runtime.environment.outdoor_temp_source,
                 "presence_state": runtime.presence_state,
                 "price_status": self._site_manager.price_manager(site_id).status(),
+                "price_statuses": {
+                    source_id: manager.status()
+                    for source_id, manager in self._site_manager.price_managers(site_id).items()
+                    if source_id
+                },
             }
             for site_id, runtime in self._site_runtimes.items()
         }
@@ -3110,14 +3119,43 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         configured = room.get("site_id")
         return configured if isinstance(configured, str) and configured else self._default_site_id()
 
-    def site_price_signal(self, site_id: str) -> PriceSignal | None:
-        """Return one site's latest price signal."""
-        return self._site_manager.price_manager(site_id).signal
+    def site_price_signal(self, site_id: str, source_id: str | None = None) -> PriceSignal | None:
+        """Return one site's latest price signal, defaulting to its primary source."""
+        return self._site_manager.price_manager(site_id, source_id).signal
+
+    def _room_energy_source_id(self, room: Mapping[str, Any], *, prefer_ac: bool = False) -> str:
+        """Resolve a room/device source within its owning site, with a stable site fallback."""
+        store = self.hass.data[DOMAIN]["store"]
+        site_id = self._room_site_id(room)
+        site = store.get_site(site_id) or {}
+        valid = {str(source.get("id")) for source in site.get("energy_sources", []) if source.get("id")}
+        devices = room.get("devices", [])
+        if prefer_ac:
+            for device in devices:
+                candidate = device.get("energy_source_id") if device.get("type") == "ac" else ""
+                if candidate in valid:
+                    return str(candidate)
+        candidate = room.get("energy_source_id")
+        if candidate in valid:
+            return str(candidate)
+        device_sources = {
+            str(device.get("energy_source_id")) for device in devices if device.get("energy_source_id") in valid
+        }
+        if len(device_sources) == 1:
+            return next(iter(device_sources))
+        default_source_id = site.get("default_energy_source_id", "")
+        return str(default_source_id) if default_source_id in valid else ""
 
     def _price_level_for(self, room: dict) -> str | None:
         """Price level the heat source orchestration may follow (opt-in per room)."""
-        signal = self._price_manager.signal
-        if signal is None or not room.get("heat_source_price_aware", False):
+        if not room.get("heat_source_price_aware", False):
+            return None
+        site_id = self._room_site_id(room)
+        signal = self._site_manager.price_manager(
+            site_id,
+            self._room_energy_source_id(room, prefer_ac=True),
+        ).signal
+        if signal is None:
             return None
         return signal.current_level
 
@@ -3125,12 +3163,17 @@ class RoomMindCoordinator(DataUpdateCoordinator):
         """Prices recorded with the history, so ranking without a forecast survives a restart."""
         store = self.hass.data.get(DOMAIN, {}).get("store")
         site_id = self._default_site_id() if store else "default"
-        return await self._async_load_site_price_history(site_id)
+        site = store.get_site(site_id) if store else None
+        source_id = str((site or {}).get("default_energy_source_id", ""))
+        return await self._async_load_site_price_history(site_id, source_id)
 
-    async def _async_load_site_price_history(self, site_id: str) -> list[tuple[float, float]]:
-        """Load recorded prices only from rooms owned by one site."""
+    async def _async_load_site_price_history(self, site_id: str, source_id: str = "") -> list[tuple[float, float]]:
+        """Load recorded prices only from rooms and the energy source that produced them."""
         if self._history_store is None:
             return []
+        store = self.hass.data[DOMAIN]["store"]
+        site = store.get_site(site_id) or {}
+        default_source_id = str(site.get("default_energy_source_id", ""))
         area_ids = self._site_room_ids.get(site_id, [])
         for area_id in area_ids:
             rows = await self.hass.async_add_executor_job(self._history_store.read_detail, area_id)
@@ -3138,6 +3181,11 @@ class RoomMindCoordinator(DataUpdateCoordinator):
             prices = []
             for row in rows:
                 try:
+                    recorded_source_id = str(row.get("price_source_id") or "")
+                    if recorded_source_id and recorded_source_id != source_id:
+                        continue
+                    if not recorded_source_id and source_id != default_source_id:
+                        continue
                     prices.append((float(row["timestamp"]), float(row["price"])))
                 except (KeyError, TypeError, ValueError):
                     continue

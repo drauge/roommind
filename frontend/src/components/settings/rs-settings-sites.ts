@@ -5,6 +5,7 @@ import type { HomeAssistant, SiteConfig } from "../../types";
 import { localize, type TranslationKey } from "../../utils/localize";
 import { errorText } from "../../utils/errors";
 import { tokens } from "../../styles/tokens";
+import "../shared/rs-segmented";
 
 interface SitesResponse {
   sites: SiteConfig[];
@@ -23,6 +24,8 @@ const EMPTY_SITE: SiteConfig = {
   outdoor_humidity_sensor: "",
   flow_temp_sensor: "",
   price_entity: "",
+  energy_sources: [],
+  default_energy_source_id: "",
   outdoor_cooling_min: 16,
   outdoor_heating_max: 22,
   climate_control_active: true,
@@ -212,23 +215,38 @@ export class RsSettingsSites extends LitElement {
     const draft = this._draft;
     const draftIndex = draft ? this._sites.findIndex((site) => site.site_id === draft.site_id) : -1;
     return html`
-      <div class="site-list">
-        ${this._sites.map(
-          (site) =>
-            html`<button
-              class=${site.site_id === draft?.site_id && !this._creating ? "selected" : ""}
-              @click=${() => this._edit(site)}
-            >
-              <span>${site.name}</span>
-              <small>
-                ${site.site_id === this._defaultSiteId ? localize("sites.default", l) : ""}
-                ${localize("sites.rooms", l, { count: site.room_count ?? 0 })}
-                ${this._siteStatus(site)}
-              </small>
-            </button>`,
-        )}
-        <ha-button @click=${this._create}>${localize("sites.create", l)}</ha-button>
+      <div class="home-tabs">
+        <rs-segmented
+          wrap
+          .label=${localize("sites.title", l)}
+          .options=${this._sites.map((site) => ({
+            value: site.site_id,
+            label: site.name,
+          }))}
+          .value=${this._creating ? null : (draft?.site_id ?? null)}
+          @value-changed=${(event: CustomEvent<{ value: string }>) => {
+            const site = this._sites.find((candidate) => candidate.site_id === event.detail.value);
+            if (site) this._edit(site);
+          }}
+        ></rs-segmented>
+        <button class="add-home" type="button" @click=${this._create}>
+          <ha-icon icon="mdi:plus"></ha-icon>
+          <span>${localize("sites.create", l)}</span>
+        </button>
       </div>
+      ${
+        draft && !this._creating
+          ? html`<p class="site-meta">
+              ${[
+                draft.site_id === this._defaultSiteId ? localize("sites.default", l) : "",
+                localize("sites.rooms", l, { count: draft.room_count ?? 0 }),
+                this._siteStatus(draft).replace(/^ · /, ""),
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>`
+          : nothing
+      }
       ${
         draft
           ? html`<div class="form">
@@ -274,7 +292,6 @@ export class RsSettingsSites extends LitElement {
               ${this._entityPicker("sites.outdoor_temp", "outdoor_temp_sensor", ["sensor", "input_number"])}
               ${this._entityPicker("sites.outdoor_humidity", "outdoor_humidity_sensor", ["sensor", "input_number"])}
               ${this._entityPicker("sites.flow_temp", "flow_temp_sensor", ["sensor", "input_number"])}
-              ${this._entityPicker("sites.price", "price_entity", ["sensor", "binary_sensor", "input_boolean"])}
               <label class="toggle"
                 ><input
                   type="checkbox"
@@ -555,24 +572,42 @@ export class RsSettingsSites extends LitElement {
         display: grid;
         gap: var(--rs-space-4);
       }
-      .site-list {
+      .home-tabs {
         display: grid;
-        gap: 8px;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: stretch;
+        gap: var(--rs-space-2);
       }
-      .site-list button {
-        border: 1px solid var(--divider-color);
+      .add-home {
+        min-height: 40px;
+        padding: 0 var(--rs-space-3);
+        border: 1px solid color-mix(in srgb, var(--primary-color) 55%, transparent);
         border-radius: 10px;
-        background: transparent;
+        background: color-mix(in srgb, var(--primary-color) 12%, var(--rs-surface));
         color: var(--primary-text-color);
-        padding: 12px;
-        text-align: left;
+        font: inherit;
+        font-size: 13px;
+        font-weight: 500;
         cursor: pointer;
         display: flex;
-        justify-content: space-between;
+        align-items: center;
+        justify-content: center;
+        gap: var(--rs-space-1);
       }
-      .site-list button.selected {
-        border-color: var(--primary-color);
-        background: var(--secondary-background-color);
+      .add-home:hover {
+        background: color-mix(in srgb, var(--primary-color) 18%, var(--rs-surface));
+      }
+      .add-home:focus-visible {
+        outline: 2px solid var(--primary-color);
+        outline-offset: 1px;
+      }
+      .add-home ha-icon {
+        --mdc-icon-size: 18px;
+      }
+      .site-meta {
+        margin: calc(-1 * var(--rs-space-2)) 0 0;
+        color: var(--secondary-text-color);
+        font-size: 12px;
       }
       small,
       .hint {
@@ -650,6 +685,9 @@ export class RsSettingsSites extends LitElement {
         color: var(--error-color);
       }
       @media (max-width: 520px) {
+        .home-tabs {
+          grid-template-columns: 1fr;
+        }
         .coords {
           grid-template-columns: 1fr;
         }

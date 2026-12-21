@@ -14,6 +14,7 @@ import type {
   PresenceAwayAction,
   OverrideDurationMode,
   SiteConfig,
+  EnergySourceConfig,
 } from "../types";
 import "./room-detail/rs-room-hero";
 import "./rs-schedule-settings";
@@ -107,6 +108,7 @@ function configDevices(c: RoomConfig): DeviceConfig[] {
  */
 const ROOM_FIELDS: [string, RoomFieldSync][] = [
   ["site_id", plain("_siteId", (c) => c?.site_id ?? "default")],
+  ["energy_source_id", plain("_energySourceId", (c) => c?.energy_source_id ?? "")],
   ["devices", plain("_devices", (c) => (c ? configDevices(c) : []))],
   ["temperature_sensor", plain("_selectedTempSensor", (c) => c?.temperature_sensor ?? "")],
   ["humidity_sensor", plain("_selectedHumiditySensor", (c) => c?.humidity_sensor ?? "")],
@@ -325,6 +327,7 @@ export class RsRoomDetail extends LitElement {
   @state() private _selectedPresencePersons: string[] = [];
   @state() private _displayName = "";
   @state() private _siteId = "default";
+  @state() private _energySourceId = "";
   @state() private _sites: SiteConfig[] = [];
   @state() private _selectedCovers: Set<string> = new Set();
   @state() private _coversAutoEnabled = false;
@@ -649,6 +652,7 @@ export class RsRoomDetail extends LitElement {
             }
           </rs-room-hero>
           ${this._sites.length > 1 ? this._renderSiteCard() : nothing}
+          ${this._energySources().length ? this._renderEnergySourceCard() : nothing}
           ${outdoor ? nothing : this._renderControlCard()}
         </div>
         <div class="col right">
@@ -676,6 +680,12 @@ export class RsRoomDetail extends LitElement {
             const next = getSelectValue(e);
             if (next && next !== this._siteId) {
               this._siteId = next;
+              this._energySourceId = "";
+              this._devices = this._devices.map((device) => {
+                const changed = { ...device };
+                delete changed.energy_source_id;
+                return changed;
+              });
               this._autoSave();
             }
           }}
@@ -685,6 +695,51 @@ export class RsRoomDetail extends LitElement {
           )}
         </ha-select>
         <p>${localize("room.site_move_warning", l)}</p>
+      </div>
+    </rs-list-card>`;
+  }
+
+  private _energySources(): EnergySourceConfig[] {
+    return this._sites.find((site) => site.site_id === this._siteId)?.energy_sources ?? [];
+  }
+
+  private _effectiveRoomEnergySourceId(): string {
+    if (this._energySourceId) return this._energySourceId;
+    return (
+      this._sites.find((site) => site.site_id === this._siteId)?.default_energy_source_id ?? ""
+    );
+  }
+
+  private _hasPriceSource(): boolean {
+    return this.priceConfigured || this._energySources().some((source) => !!source.price_entity);
+  }
+
+  private _renderEnergySourceCard() {
+    const l = this.hass.language;
+    const site = this._sites.find((candidate) => candidate.site_id === this._siteId);
+    const sources = site?.energy_sources ?? [];
+    const inherited = site?.default_energy_source_id ?? "";
+    return html`<rs-list-card>
+      <div class="site-picker">
+        <label>${localize("energy.room_default", l)}</label>
+        <ha-select
+          .value=${this._energySourceId || "__home_default__"}
+          @selected=${(event: Event) => {
+            const value = getSelectValue(event);
+            this._energySourceId = value === "__home_default__" ? "" : value;
+            this._autoSave();
+          }}
+        >
+          <ha-list-item value="__home_default__"
+            >${localize("energy.inherit_home", l, {
+              source: sources.find((source) => source.id === inherited)?.name ?? "—",
+            })}</ha-list-item
+          >
+          ${sources.map(
+            (source) => html`<ha-list-item value=${source.id}>${source.name}</ha-list-item>`,
+          )}
+        </ha-select>
+        <p>${localize("energy.room_hint", l)}</p>
       </div>
     </rs-list-card>`;
   }
@@ -784,7 +839,7 @@ export class RsRoomDetail extends LitElement {
           .overrideDurationMode=${this._overrideDurationMode}
           .overrideDurationMinutes=${this._overrideDurationMinutes}
           .priceShift=${this._priceShift}
-          .priceConfigured=${this.priceConfigured}
+          .priceConfigured=${this._hasPriceSource()}
           .preheatSides=${this._preheatSides()}
           .scheduleOffAction=${this.scheduleOffAction}
           .presenceAwayAction=${this.presenceAwayAction}
@@ -806,6 +861,8 @@ export class RsRoomDetail extends LitElement {
           .area=${this.area}
           .editing=${false}
           .devices=${this._devices}
+          .energySources=${this._energySources()}
+          .roomEnergySourceId=${this._effectiveRoomEnergySourceId()}
           .selectedTempSensor=${this._selectedTempSensor}
           .valveProtectionExclude=${this._valveProtectionExclude}
           .valveProtectionEnabled=${this.valveProtectionEnabled}
@@ -875,7 +932,7 @@ export class RsRoomDetail extends LitElement {
                 .outdoorThreshold=${this._heatSourceOutdoorThreshold}
                 .acMinOutdoor=${this._heatSourceAcMinOutdoor}
                 .priceAware=${this._heatSourcePriceAware}
-                .priceConfigured=${this.priceConfigured}
+                .priceConfigured=${this._hasPriceSource()}
                 .outdoorTemp=${this.outdoorTemp}
                 .climateMode=${this._climateMode}
                 .acCoolOnly=${this._acHeatingLocked()}
@@ -1142,6 +1199,8 @@ export class RsRoomDetail extends LitElement {
             .editing=${true}
             .focusEntity=${this._focusDevice}
             .devices=${this._devices}
+            .energySources=${this._energySources()}
+            .roomEnergySourceId=${this._effectiveRoomEnergySourceId()}
             .selectedTempSensor=${this._selectedTempSensor}
             .valveProtectionExclude=${this._valveProtectionExclude}
             .valveProtectionEnabled=${this.valveProtectionEnabled}
@@ -1289,7 +1348,7 @@ export class RsRoomDetail extends LitElement {
             .outdoorThreshold=${this._heatSourceOutdoorThreshold}
             .acMinOutdoor=${this._heatSourceAcMinOutdoor}
             .priceAware=${this._heatSourcePriceAware}
-            .priceConfigured=${this.priceConfigured}
+            .priceConfigured=${this._hasPriceSource()}
             .outdoorTemp=${this.outdoorTemp}
             .climateMode=${this._climateMode}
             .acCoolOnly=${this._acHeatingLocked()}

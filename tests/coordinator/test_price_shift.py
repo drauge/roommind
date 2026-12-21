@@ -64,6 +64,37 @@ async def test_status_and_orchestration_level(hass, mock_config_entry):
 
 
 @pytest.mark.asyncio
+async def test_mixed_room_uses_ac_provider_for_price_aware_orchestration(hass, mock_config_entry):
+    coordinator, _ = await _cycle(hass, mock_config_entry, SAMPLE_ROOM, ("on", None))
+    store = hass.data["roommind"]["store"]
+    site = {
+        **store.get_site("default"),
+        "energy_sources": [
+            {"id": "district", "name": "District", "kind": "district_heat", "price_entity": ""},
+            {"id": "grid", "name": "Grid", "kind": "electricity", "price_entity": "binary_sensor.cheap"},
+        ],
+        "default_energy_source_id": "district",
+    }
+    store.get_site.side_effect = lambda site_id: site if site_id == "default" else None
+    coordinator._site_manager._default_price_source_ids["default"] = "district"
+    coordinator._site_manager.price_manager("default", "district").signal = MagicMock(current_level="expensive")
+    coordinator._site_manager.price_manager("default", "grid").signal = MagicMock(current_level="cheap")
+    room = {
+        "site_id": "default",
+        "energy_source_id": "district",
+        "heat_source_price_aware": True,
+        "devices": [
+            {"entity_id": "climate.radiator", "type": "trv", "energy_source_id": "district"},
+            {"entity_id": "climate.ac", "type": "ac", "energy_source_id": "grid"},
+        ],
+    }
+
+    assert coordinator._room_energy_source_id(room) == "district"
+    assert coordinator._room_energy_source_id(room, prefer_ac=True) == "grid"
+    assert coordinator._price_level_for(room) == "cheap"
+
+
+@pytest.mark.asyncio
 async def test_price_history_is_read_from_the_recorded_rows(hass, mock_config_entry):
     coordinator, _ = await _cycle(hass, mock_config_entry, SAMPLE_ROOM, ("on", None))
     coordinator._history_store = MagicMock()

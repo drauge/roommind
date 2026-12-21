@@ -146,6 +146,8 @@ export interface DeviceConfig {
   entity_id: string;
   type: DeviceType;
   role: DeviceRole;
+  /** Named energy source from the owning home; empty inherits the room default. */
+  energy_source_id?: string;
   heating_system_type?: string;
   idle_action?: "off" | "fan_only" | "setback" | "low"; // default "off"
   idle_fan_mode?: string; // default "low"
@@ -205,6 +207,8 @@ export type MasterOffMode = "off" | "temperature";
 export interface RoomConfig {
   area_id: string;
   site_id?: string;
+  /** Named energy source from the owning home; devices may override it. */
+  energy_source_id?: string;
   thermostats: string[];
   acs: string[];
   devices?: DeviceConfig[];
@@ -293,6 +297,15 @@ export interface RoomConfig {
   live?: RoomLiveData;
 }
 
+export type EnergySourceKind = "electricity" | "gas" | "district_heat" | "other";
+
+export interface EnergySourceConfig {
+  id: string;
+  name: string;
+  kind: EnergySourceKind;
+  price_entity: string;
+}
+
 export interface SiteConfig {
   site_id: string;
   name: string;
@@ -304,6 +317,8 @@ export interface SiteConfig {
   outdoor_humidity_sensor: string;
   flow_temp_sensor: string;
   price_entity: string;
+  energy_sources: EnergySourceConfig[];
+  default_energy_source_id: string;
   outdoor_cooling_min: number;
   outdoor_heating_max: number;
   climate_control_active: boolean;
@@ -331,6 +346,7 @@ export interface SiteConfig {
     outdoor_temp_source?: string;
     presence_state?: "home" | "away" | "unknown";
     price_status?: PriceStatus | null;
+    price_statuses?: Record<string, PriceStatus | null>;
   };
 }
 

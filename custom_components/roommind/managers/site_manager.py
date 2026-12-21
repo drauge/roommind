@@ -24,7 +24,8 @@ class SiteManager:
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
         self.solar_calculator = compute_q_solar_norm
-        self._price_managers: dict[str, PriceManager] = {}
+        self._price_managers: dict[tuple[str, str], PriceManager] = {}
+        self._default_price_source_ids: dict[str, str] = {}
         self._weather_managers: dict[str, WeatherManager] = {}
         self._runtimes: dict[str, SiteRuntime] = {}
 
@@ -33,9 +34,20 @@ class SiteManager:
         """Snapshots built for the latest cycle."""
         return MappingProxyType(self._runtimes)
 
-    def price_manager(self, site_id: str) -> PriceManager:
-        """Return the persistent price manager for one site."""
-        return self._price_managers.setdefault(site_id, PriceManager(self._hass))
+    def price_manager(self, site_id: str, source_id: str | None = None) -> PriceManager:
+        """Return one persistent site/source price manager; None means the site default."""
+        resolved_source_id = self._default_price_source_ids.get(site_id, "") if source_id is None else source_id
+        return self._price_managers.setdefault((site_id, resolved_source_id), PriceManager(self._hass))
+
+    def price_managers(self, site_id: str) -> Mapping[str, PriceManager]:
+        """Return configured price managers for a site's named energy sources."""
+        return MappingProxyType(
+            {
+                source_id: manager
+                for (candidate, source_id), manager in self._price_managers.items()
+                if candidate == site_id
+            }
+        )
 
     def weather_manager(self, site_id: str) -> WeatherManager:
         """Return the persistent weather manager for one site."""
@@ -45,11 +57,13 @@ class SiteManager:
         self,
         global_settings: Mapping[str, Any],
         sites: Mapping[str, Mapping[str, Any]],
-        load_price_history: Callable[[str], Awaitable[list[tuple[float, float]]]],
+        load_price_history: Callable[[str, str], Awaitable[list[tuple[float, float]]]],
     ) -> Mapping[str, SiteRuntime]:
         """Build all site snapshots, caching forecasts by entity for this cycle."""
         forecasts: dict[str, list[dict]] = {}
         runtimes: dict[str, SiteRuntime] = {}
+        configured_price_keys: set[tuple[str, str]] = set()
+        default_source_ids: dict[str, str] = {}
         for site_id, raw in sites.items():
             config = SiteConfig.from_dict(site_id, raw)
             settings = site_settings(global_settings, raw)
@@ -107,11 +121,25 @@ class SiteManager:
                 solar_irradiance=solar,
                 available=outdoor_temp is not None,
             )
-            price_manager = self.price_manager(site_id)
-            await price_manager.async_update(
-                settings,
-                partial(load_price_history, site_id),
-            )
+            energy_sources = settings.get("energy_sources", [])
+            if energy_sources:
+                default_source_ids[site_id] = str(settings.get("default_energy_source_id") or energy_sources[0]["id"])
+                for source in energy_sources:
+                    source_id = str(source["id"])
+                    configured_price_keys.add((site_id, source_id))
+                    price_manager = self.price_manager(site_id, source_id)
+                    await price_manager.async_update(
+                        {"price_entity": source.get("price_entity", "")},
+                        partial(load_price_history, site_id, source_id),
+                    )
+            else:
+                default_source_ids[site_id] = ""
+                configured_price_keys.add((site_id, ""))
+                price_manager = self.price_manager(site_id, "")
+                await price_manager.async_update(
+                    settings,
+                    partial(load_price_history, site_id, ""),
+                )
             runtimes[site_id] = SiteRuntime(
                 config=config,
                 settings=MappingProxyType(settings),
@@ -120,8 +148,9 @@ class SiteManager:
             )
 
         self._price_managers = {
-            site_id: manager for site_id, manager in self._price_managers.items() if site_id in runtimes
+            key: manager for key, manager in self._price_managers.items() if key in configured_price_keys
         }
+        self._default_price_source_ids = default_source_ids
         self._weather_managers = {
             site_id: manager for site_id, manager in self._weather_managers.items() if site_id in runtimes
         }

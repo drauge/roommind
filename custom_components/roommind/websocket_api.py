@@ -153,6 +153,7 @@ def _get_coordinator(hass: HomeAssistant) -> RoomMindCoordinator | None:
 
 _ROOM_SAVE_FIELDS = (
     "site_id",
+    "energy_source_id",
     "thermostats",
     "acs",
     "devices",
@@ -230,6 +231,7 @@ _SITE_WEATHER = vol.Any("", vol.Match(r"^weather\.[a-z0-9_]+$"))
 _SITE_PRICE = vol.Any("", vol.Match(r"^(sensor|binary_sensor|input_boolean)\.[a-z0-9_]+$"))
 _SITE_PRESENCE = vol.Match(r"^(binary_sensor|input_boolean)\.[a-z0-9_]+$")
 _SITE_ID = vol.All(str, vol.Length(min=1, max=64), vol.Match(r"^[a-z][a-z0-9_]{0,63}$"))
+_ENERGY_SOURCE_ID = vol.Any("", _SITE_ID)
 
 
 def _room_controllable_entities(room: dict) -> set[str]:
@@ -671,6 +673,7 @@ async def websocket_list_rooms(
         vol.Required("type"): "roommind/rooms/save",
         vol.Required("area_id"): str,
         vol.Optional("site_id"): _SITE_ID,
+        vol.Optional("energy_source_id"): _ENERGY_SOURCE_ID,
         vol.Optional("thermostats"): [str],
         vol.Optional("acs"): [str],
         vol.Optional("devices"): [
@@ -680,6 +683,7 @@ async def websocket_list_rooms(
                     vol.Required("type"): vol.In(["trv", "ac"]),
                     vol.Optional("role", default="auto"): vol.In(["primary", "secondary", "auto"]),
                     vol.Optional("heating_system_type", default=""): vol.In(["", "radiator", "underfloor"]),
+                    vol.Optional("energy_source_id", default=""): _ENERGY_SOURCE_ID,
                     vol.Optional("idle_action", default="off"): vol.In(["off", "fan_only", "setback", "low"]),
                     vol.Optional("idle_fan_mode", default="low"): str,
                     # No default: devices without it keep their stored form (#255)
@@ -1162,6 +1166,13 @@ _SITE_GROUP_SCHEMA = {
     vol.Optional("off_mode", default=MASTER_OFF_MODE_OFF): vol.In(MASTER_OFF_MODES),
 }
 
+_ENERGY_SOURCE_SCHEMA = {
+    vol.Required("id"): _SITE_ID,
+    vol.Required("name"): vol.All(str, vol.Length(min=1, max=100)),
+    vol.Required("kind"): vol.In(["electricity", "gas", "district_heat", "other"]),
+    vol.Optional("price_entity", default=""): _SITE_PRICE,
+}
+
 _SITE_SAVE_SCHEMA = {
     vol.Required("type"): "roommind/sites/save",
     vol.Required("site_id"): _SITE_ID,
@@ -1174,7 +1185,9 @@ _SITE_SAVE_SCHEMA = {
     vol.Optional("outdoor_temp_sensor", default=""): _SITE_SENSOR,
     vol.Optional("outdoor_humidity_sensor", default=""): _SITE_SENSOR,
     vol.Optional("flow_temp_sensor", default=""): _SITE_SENSOR,
-    vol.Optional("price_entity", default=""): _SITE_PRICE,
+    vol.Optional("price_entity"): _SITE_PRICE,
+    vol.Optional("energy_sources"): [_ENERGY_SOURCE_SCHEMA],
+    vol.Optional("default_energy_source_id"): _ENERGY_SOURCE_ID,
     vol.Optional("outdoor_cooling_min", default=16.0): vol.Coerce(float),
     vol.Optional("outdoor_heating_max", default=22.0): vol.Coerce(float),
     vol.Optional("climate_control_active", default=True): bool,
@@ -1251,6 +1264,19 @@ async def websocket_save_site(
     store = hass.data[DOMAIN]["store"]
     site_id = msg["site_id"]
     config = {key: value for key, value in msg.items() if key not in ("id", "type", "make_default")}
+    existing = store.get_site(site_id) or {}
+    if "energy_sources" not in config and existing.get("energy_sources") is not None:
+        config["energy_sources"] = existing["energy_sources"]
+    if "default_energy_source_id" not in config and existing.get("default_energy_source_id") is not None:
+        config["default_energy_source_id"] = existing["default_energy_source_id"]
+    default_source_id = config.get("default_energy_source_id", "")
+    if default_source_id and "price_entity" in config:
+        config["energy_sources"] = [
+            {**source, "price_entity": config.get("price_entity", "")}
+            if source.get("id") == default_source_id
+            else source
+            for source in config.get("energy_sources", [])
+        ]
     for field in (
         "weather_entity",
         "outdoor_temp_sensor",
@@ -1259,6 +1285,11 @@ async def websocket_save_site(
         "price_entity",
     ):
         entity_id = config.get(field, "")
+        if entity_id and _is_roommind_entity(hass, entity_id):
+            connection.send_error(msg["id"], "invalid_entity", f"Cannot use RoomMind entity '{entity_id}'")
+            return
+    for source in config.get("energy_sources", []):
+        entity_id = source.get("price_entity", "")
         if entity_id and _is_roommind_entity(hass, entity_id):
             connection.send_error(msg["id"], "invalid_entity", f"Cannot use RoomMind entity '{entity_id}'")
             return

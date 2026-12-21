@@ -50,16 +50,16 @@ export const SETTINGS_GROUPS: SettingsGroup[] = [
     label: "settings.group.operation",
     categories: [
       {
-        id: "sites",
-        icon: "mdi:home-group",
-        title: "sites.title",
-        intro: "sites.intro",
-      },
-      {
         id: "general",
         icon: "mdi:power",
         title: "settings.general_title",
         intro: "settings.intro.general",
+      },
+      {
+        id: "sites",
+        icon: "mdi:home-group",
+        title: "sites.title",
+        intro: "sites.intro",
       },
       {
         id: "vacation",

@@ -15,10 +15,10 @@ from custom_components.roommind.sites import (
 )
 
 
-def _site(site_id: str = "ams", **changes: object) -> dict:
+def _site(site_id: str = "site_a", **changes: object) -> dict:
     value = {
         "site_id": site_id,
-        "name": "Amsterdam",
+        "name": "Home A",
         "time_zone": "Europe/Amsterdam",
         "latitude": 52.37,
         "longitude": 4.9,
@@ -29,22 +29,22 @@ def _site(site_id: str = "ams", **changes: object) -> dict:
 
 def test_validate_site_rejects_unsafe_ids_and_coordinates() -> None:
     with pytest.raises(SiteValidationError):
-        validate_site("../ams", _site())
+        validate_site("../site_a", _site())
     with pytest.raises(SiteValidationError):
-        validate_site("ams", _site(latitude=float("nan")))
+        validate_site("site_a", _site(latitude=float("nan")))
     with pytest.raises(SiteValidationError):
-        validate_site("ams", _site(longitude=181))
+        validate_site("site_a", _site(longitude=181))
 
 
 def test_validate_site_rejects_unknown_time_zone() -> None:
     with pytest.raises(SiteValidationError):
-        validate_site("ams", _site(time_zone="Europe/Nowhere"))
+        validate_site("site_a", _site(time_zone="Europe/Nowhere"))
 
 
 def test_validate_site_rejects_ambiguous_semantic_presence_sources() -> None:
     with pytest.raises(SiteValidationError, match="at most one"):
         validate_site(
-            "ams",
+            "site_a",
             _site(presence_entities=["binary_sensor.home_a", "input_boolean.home_b"]),
         )
 
@@ -98,15 +98,15 @@ async def test_legacy_load_migrates_once_without_losing_room_or_thermal_data(sto
 @pytest.mark.asyncio
 async def test_site_crud_and_safe_delete(store) -> None:
     await store.async_load()
-    await store.async_save_site("ams", _site())
-    await store.async_save_room("living", {"site_id": "ams"})
+    await store.async_save_site("site_a", _site())
+    await store.async_save_room("living", {"site_id": "site_a"})
 
     with pytest.raises(SiteValidationError, match="used by rooms"):
-        await store.async_delete_site("ams")
+        await store.async_delete_site("site_a")
 
     await store.async_save_room("living", {"site_id": "default"})
-    await store.async_delete_site("ams")
-    assert store.get_site("ams") is None
+    await store.async_delete_site("site_a")
+    assert store.get_site("site_a") is None
     assert store.get_room("living") is not None
 
 
@@ -118,33 +118,105 @@ async def test_unknown_room_site_is_rejected_before_save(store) -> None:
 
 
 def test_resolved_site_id_uses_default_only_for_legacy_room() -> None:
-    settings = {"default_site_id": "vno"}
-    assert resolved_site_id({}, settings) == "vno"
-    assert resolved_site_id({"site_id": "ams"}, settings) == "ams"
+    settings = {"default_site_id": "site_a"}
+    assert resolved_site_id({}, settings) == "site_a"
+    assert resolved_site_id({"site_id": "site_b"}, settings) == "site_b"
+
+
+def test_legacy_price_entity_migrates_to_one_named_energy_source() -> None:
+    validated = validate_site("site_a", _site(price_entity="sensor.dynamic_tariff"))
+
+    assert validated["energy_sources"] == [
+        {
+            "id": "electricity",
+            "name": "Electricity",
+            "kind": "electricity",
+            "price_entity": "sensor.dynamic_tariff",
+        }
+    ]
+    assert validated["default_energy_source_id"] == "electricity"
+
+
+def test_energy_source_validation_rejects_duplicates_and_foreign_default() -> None:
+    source = {"id": "grid", "name": "Grid", "kind": "electricity", "price_entity": ""}
+    with pytest.raises(SiteValidationError, match="Duplicate energy source"):
+        validate_site("site_a", _site(energy_sources=[source, source]))
+    with pytest.raises(SiteValidationError, match="must reference"):
+        validate_site(
+            "site_a",
+            _site(energy_sources=[source], default_energy_source_id="gas"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_room_and_device_energy_sources_are_scoped_to_their_site(store) -> None:
+    await store.async_load()
+    await store.async_save_site(
+        "site_a",
+        _site(
+            energy_sources=[
+                {"id": "grid", "name": "Grid", "kind": "electricity", "price_entity": "sensor.grid"},
+                {"id": "boiler", "name": "Boiler", "kind": "gas", "price_entity": ""},
+            ],
+            default_energy_source_id="boiler",
+        ),
+    )
+    saved = await store.async_save_room(
+        "living",
+        {
+            "site_id": "site_a",
+            "energy_source_id": "boiler",
+            "devices": [
+                {"entity_id": "climate.radiator", "type": "trv", "energy_source_id": "boiler"},
+                {"entity_id": "climate.ac", "type": "ac", "energy_source_id": "grid"},
+            ],
+        },
+    )
+    assert saved["energy_source_id"] == "boiler"
+    assert saved["devices"][1]["energy_source_id"] == "grid"
+
+    partial = await store.async_save_site("site_a", {"name": "Renamed home"})
+    assert partial["default_energy_source_id"] == "boiler"
+    assert [source["id"] for source in partial["energy_sources"]] == ["grid", "boiler"]
+
+    with pytest.raises(SiteValidationError, match="Unknown device energy source"):
+        await store.async_save_room(
+            "living",
+            {"devices": [{"entity_id": "climate.ac", "type": "ac", "energy_source_id": "foreign"}]},
+        )
+
+    with pytest.raises(SiteValidationError, match="still used"):
+        await store.async_save_site(
+            "site_a",
+            _site(
+                energy_sources=[{"id": "grid", "name": "Grid", "kind": "electricity", "price_entity": "sensor.grid"}],
+                default_energy_source_id="grid",
+            ),
+        )
 
 
 @pytest.mark.asyncio
 async def test_site_manager_builds_isolated_snapshots_and_fetches_shared_forecast_once(hass) -> None:
     hass.states.get.return_value = None
     sites = {
-        "ams": _site(
-            "ams",
+        "site_a": _site(
+            "site_a",
             weather_entity="weather.shared",
-            outdoor_temp_sensor="sensor.ams_outdoor",
+            outdoor_temp_sensor="sensor.site_a_outdoor",
         ),
-        "vno": {
+        "site_b": {
             **_site(
-                "vno",
-                name="Vilnius",
+                "site_b",
+                name="Home B",
                 time_zone="Europe/Vilnius",
                 latitude=54.68,
                 longitude=25.28,
             ),
             "weather_entity": "weather.shared",
-            "outdoor_temp_sensor": "sensor.vno_outdoor",
+            "outdoor_temp_sensor": "sensor.site_b_outdoor",
         },
     }
-    values = {"sensor.ams_outdoor": 8.0, "sensor.vno_outdoor": -4.0}
+    values = {"sensor.site_a_outdoor": 8.0, "sensor.site_b_outdoor": -4.0}
 
     def read_sensor(_hass, entity_id, *_args):
         return values.get(entity_id)
@@ -165,8 +237,36 @@ async def test_site_manager_builds_isolated_snapshots_and_fetches_shared_forecas
     ):
         runtimes = await manager.async_build_runtimes({}, sites, AsyncMock(return_value=[]))
 
-    assert runtimes["ams"].environment.outdoor_temp == 8.0
-    assert runtimes["vno"].environment.outdoor_temp == -4.0
-    assert runtimes["ams"].config.time_zone.key == "Europe/Amsterdam"
-    assert runtimes["vno"].config.time_zone.key == "Europe/Vilnius"
+    assert runtimes["site_a"].environment.outdoor_temp == 8.0
+    assert runtimes["site_b"].environment.outdoor_temp == -4.0
+    assert runtimes["site_a"].config.time_zone.key == "Europe/Amsterdam"
+    assert runtimes["site_b"].config.time_zone.key == "Europe/Vilnius"
     assert forecast.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_site_manager_keeps_each_energy_price_source_independent(hass) -> None:
+    hass.states.get.return_value = None
+    site = _site(
+        energy_sources=[
+            {"id": "grid", "name": "Grid", "kind": "electricity", "price_entity": "sensor.grid"},
+            {"id": "boiler", "name": "Boiler", "kind": "gas", "price_entity": "sensor.gas"},
+        ],
+        default_energy_source_id="boiler",
+    )
+    manager = SiteManager(hass)
+    with (
+        patch(
+            "custom_components.roommind.managers.site_manager.WeatherManager.async_read_forecast",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch(
+            "custom_components.roommind.managers.site_manager.PriceManager.async_update",
+            new=AsyncMock(),
+        ) as update,
+    ):
+        await manager.async_build_runtimes({}, {"site_a": site}, AsyncMock(return_value=[]))
+
+    assert set(manager.price_managers("site_a")) == {"grid", "boiler"}
+    assert manager.price_manager("site_a") is manager.price_manager("site_a", "boiler")
+    assert update.await_count == 2
