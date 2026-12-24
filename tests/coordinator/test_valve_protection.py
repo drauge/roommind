@@ -15,6 +15,13 @@ from .conftest import (
 )
 
 
+def _mock_states_with_valve(temp="21.0"):
+    return make_mock_states_get(
+        temp=temp,
+        extra={"climate.living_room": ("off", {"hvac_modes": ["heat", "off"], "max_temp": 30.0})},
+    )
+
+
 class TestValveProtection:
     """Tests for valve protection (anti-seize) cycling."""
 
@@ -45,7 +52,7 @@ class TestValveProtection:
         }
         store.async_save_settings = AsyncMock()
         hass.data = {"roommind": {"store": store}}
-        hass.states.get = MagicMock(side_effect=make_mock_states_get(temp="21.0"))
+        hass.states.get = MagicMock(side_effect=_mock_states_with_valve())
         hass.services.async_call = AsyncMock()
 
         coordinator = _create_coordinator(hass, mock_config_entry)
@@ -173,7 +180,7 @@ class TestValveProtection:
         }
         store.async_save_settings = AsyncMock()
         hass.data = {"roommind": {"store": store}}
-        hass.states.get = MagicMock(side_effect=make_mock_states_get(temp="21.0"))
+        hass.states.get = MagicMock(side_effect=_mock_states_with_valve())
         hass.services.async_call = AsyncMock()
 
         coordinator = _create_coordinator(hass, mock_config_entry)
@@ -201,7 +208,7 @@ class TestValveProtection:
         }
         store.async_save_settings = AsyncMock()
         hass.data = {"roommind": {"store": store}}
-        hass.states.get = MagicMock(side_effect=make_mock_states_get(temp="21.0"))
+        hass.states.get = MagicMock(side_effect=_mock_states_with_valve())
         hass.services.async_call = AsyncMock()
 
         coordinator = _create_coordinator(hass, mock_config_entry)
@@ -243,7 +250,7 @@ class TestValveProtection:
         }
         store.async_save_settings = AsyncMock()
         hass.data = {"roommind": {"store": store}}
-        hass.states.get = MagicMock(side_effect=make_mock_states_get(temp="21.0"))
+        hass.states.get = MagicMock(side_effect=_mock_states_with_valve())
         hass.services.async_call = AsyncMock()
 
         coordinator = _create_coordinator(hass, mock_config_entry)

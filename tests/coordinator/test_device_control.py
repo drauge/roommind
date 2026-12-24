@@ -505,7 +505,16 @@ class TestFahrenheitConversion:
         store.async_save_settings = AsyncMock()
         hass.data = {"roommind": {"store": store}}
         hass.states.get = MagicMock(
-            side_effect=make_mock_states_get(temp="69.8", temp_unit="°F"),  # 69.8degF ~ 21degC
+            side_effect=make_mock_states_get(
+                temp="69.8",
+                temp_unit="°F",  # 69.8degF ~ 21degC
+                extra={
+                    "climate.living_room": (
+                        "off",
+                        {"hvac_modes": ["heat", "off"], "max_temp": 95.0},
+                    )
+                },
+            ),
         )
         hass.services.async_call = AsyncMock()
 

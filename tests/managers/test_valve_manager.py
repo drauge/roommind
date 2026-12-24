@@ -369,6 +369,73 @@ async def test_finish_cycles_happy_path(vm):
     assert vm.actuation_dirty is True
 
 
+async def _run_cycle(vm, state):
+    """Start and finish a real protection cycle, returning restore calls."""
+    vm.hass.states.get = MagicMock(return_value=state)
+    vm.hass.services.async_call = AsyncMock()
+    await vm.async_check_and_cycle(_STALE_ROOMS, _STALE_SETTINGS)
+    assert "climate.trv1" in vm._cycling
+
+    vm._cycling["climate.trv1"] = time.time() - 100
+    vm.hass.services.async_call.reset_mock()
+    await vm.async_finish_cycles()
+    return [call.args for call in vm.hass.services.async_call.call_args_list]
+
+
+def _climate_state(mode: str, **attributes):
+    state = MagicMock()
+    state.state = mode
+    state.attributes = {
+        "hvac_modes": ["auto", "heat", "off"],
+        "max_temp": 30.0,
+        "temperature": 21.0,
+        **attributes,
+    }
+    return state
+
+
+@pytest.mark.asyncio
+async def test_cycle_restores_auto_schedule(vm):
+    """An automatic schedule is resumed without creating a temperature override."""
+    calls = await _run_cycle(vm, _climate_state("auto", preset_mode="auto", temperature=22.0))
+
+    assert any(service == "set_hvac_mode" and data["hvac_mode"] == "auto" for _, service, data in calls)
+    assert not any(service in ("set_temperature", "set_preset_mode") for _, service, _ in calls)
+
+
+@pytest.mark.asyncio
+async def test_cycle_restores_off(vm):
+    """A thermostat that was off before the exercise returns to off."""
+    calls = await _run_cycle(vm, _climate_state("off", temperature=None))
+
+    assert [(service, data) for _, service, data in calls] == [
+        ("set_hvac_mode", {"entity_id": "climate.trv1", "hvac_mode": "off"})
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preset", ["away", "vacation"])
+async def test_cycle_restores_named_preset(vm, preset):
+    """Away and vacation presets are restored instead of their incidental setpoint."""
+    calls = await _run_cycle(vm, _climate_state("auto", preset_mode=preset, temperature=16.0))
+
+    assert [(service, data) for _, service, data in calls] == [
+        ("set_hvac_mode", {"entity_id": "climate.trv1", "hvac_mode": "auto"}),
+        ("set_preset_mode", {"entity_id": "climate.trv1", "preset_mode": preset}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cycle_restores_manual_heat_setpoint(vm):
+    """A manual heat mode gets both its mode and target temperature back."""
+    calls = await _run_cycle(vm, _climate_state("heat", preset_mode="auto", temperature=19.5))
+
+    assert [(service, data) for _, service, data in calls] == [
+        ("set_hvac_mode", {"entity_id": "climate.trv1", "hvac_mode": "heat"}),
+        ("set_temperature", {"entity_id": "climate.trv1", "temperature": 19.5}),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_finish_cycles_close_does_not_wait_for_an_earlier_failure(vm):
     """The close goes out once (#626): an earlier failed off must not hold it back."""

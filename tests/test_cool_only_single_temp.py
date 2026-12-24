@@ -41,6 +41,7 @@ async def test_api_create_with_single_temps_sets_the_cool_side(store):
 
 @pytest.mark.asyncio
 async def test_api_update_with_single_temps_sets_the_cool_side(store):
+    await store.async_load()
     await store.async_save_room("buero", {"climate_mode": "cool_only", "comfort_cool": 23.0})
     room = await store.async_save_room("buero", {"comfort_temp": 25.0})
     assert room["comfort_cool"] == 25.0
